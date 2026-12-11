@@ -7,14 +7,19 @@ use anyhow::Result;
 use jetstream::consume_jetstream;
 use jsonl_file::consume_jsonl_file;
 use metrics::{counter, histogram};
-use microcosm_links::{parse_any_link, record::walk_record, CollectedLink};
+use microcosm_links::{did::parse_did, parse_any_link, record::walk_record, CollectedLink};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
 use tinyjson::JsonValue;
 use tokio_util::sync::CancellationToken;
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "plain pass-through of cli settings; grouping them is a separate cleanup"
+)]
 pub fn consume(
     mut store: impl LinkStorage,
     qsize: Arc<AtomicU32>,
@@ -23,7 +28,12 @@ pub fn consume(
     stream: String,
     staying_alive: CancellationToken,
     link_from_collections: Vec<String>,
+    exclusions: Vec<Exclusion>,
 ) -> Result<()> {
+    if !exclusions.is_empty() {
+        println!("dropping commit events for these (collection, did)s: {exclusions:?}");
+    }
+
     let mut fixture_cursor = None;
     let (receiver, consumer_handle) = if let Some(f) = fixture {
         let (sender, receiver) = flume::bounded(21);
@@ -60,6 +70,16 @@ pub fn consume(
     };
 
     for update in receiver.iter() {
+        if let Some((did, collection)) = commit_did_collection(&update)
+            .filter(|&(did, collection)| exclusions.iter().any(|e| e.matches(did, collection)))
+        {
+            counter!("consumer_events_excluded",
+                "did" => did.to_string(),
+                "collection" => collection.to_string(),
+            )
+            .increment(1);
+            continue;
+        }
         if let Some((action, ts)) = get_actionable(&update) {
             {
                 store.push(&action, fixture_cursor.unwrap_or(ts)).unwrap();
@@ -71,6 +91,73 @@ pub fn consume(
     }
 
     consumer_handle.join().unwrap()
+}
+
+/// Drop commit events in one collection from one DID
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exclusion {
+    pub collection: String,
+    pub did: String,
+}
+
+impl Exclusion {
+    fn matches(&self, did: &str, collection: &str) -> bool {
+        self.did == did && self.collection == collection
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ExclusionParseError {
+    #[error("expected `<collection>:<did>`, but found no `:`")]
+    MissingSeparator,
+    #[error("{0:?} doesn't look like a collection nsid")]
+    InvalidCollection(String),
+    #[error("{0:?} doesn't look like a did")]
+    InvalidDid(String),
+}
+
+/// Parses `<collection>:<did>`, eg. `fm.teal.feed.play:did:plc:hdhoaan3xa3jiuq4fg4mefid`
+impl FromStr for Exclusion {
+    type Err = ExclusionParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        // nsids can't contain `:`, so the first one ends the collection
+        let (collection, did) = s
+            .split_once(':')
+            .ok_or(ExclusionParseError::MissingSeparator)?;
+        // loose nsid check: mostly here to catch a forgotten collection
+        let looks_like_nsid = collection.contains('.')
+            && collection
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+        if !looks_like_nsid {
+            return Err(ExclusionParseError::InvalidCollection(
+                collection.to_string(),
+            ));
+        }
+        let did = parse_did(did).ok_or_else(|| ExclusionParseError::InvalidDid(did.to_string()))?;
+        Ok(Self {
+            collection: collection.to_string(),
+            did,
+        })
+    }
+}
+
+/// The `did` and `commit.collection` of a jetstream commit event
+fn commit_did_collection(event: &JsonValue) -> Option<(&str, &str)> {
+    let JsonValue::Object(root) = event else {
+        return None;
+    };
+    let JsonValue::String(did) = root.get("did")? else {
+        return None;
+    };
+    let JsonValue::Object(commit) = root.get("commit")? else {
+        return None;
+    };
+    let JsonValue::String(collection) = commit.get("collection")? else {
+        return None;
+    };
+    Some((did, collection))
 }
 
 pub fn get_actionable(event: &JsonValue) -> Option<(ActionableEvent, u64)> {
@@ -426,6 +513,52 @@ mod tests {
                 1746460800000001
             ))
         )
+    }
+
+    #[test]
+    fn test_parse_exclusion() {
+        assert_eq!(
+            "fm.teal.feed.play:did:plc:hdhoaan3xa3jiuq4fg4mefid".parse(),
+            Ok(Exclusion {
+                collection: "fm.teal.feed.play".into(),
+                did: "did:plc:hdhoaan3xa3jiuq4fg4mefid".into(),
+            })
+        );
+        assert_eq!(
+            "fm.teal.feed.play".parse::<Exclusion>(),
+            Err(ExclusionParseError::MissingSeparator)
+        );
+        // forgot the collection
+        assert_eq!(
+            "did:plc:hdhoaan3xa3jiuq4fg4mefid".parse::<Exclusion>(),
+            Err(ExclusionParseError::InvalidCollection("did".into()))
+        );
+        assert_eq!(
+            "fm.teal.feed.play:example.com".parse::<Exclusion>(),
+            Err(ExclusionParseError::InvalidDid("example.com".into()))
+        );
+    }
+
+    #[test]
+    fn test_commit_did_collection() {
+        let commit: JsonValue = r#"{
+            "did":"did:plc:hdhoaan3xa3jiuq4fg4mefid","time_us":1,"kind":"commit",
+            "commit":{"operation":"delete","collection":"fm.teal.feed.play","rkey":"3n46me77wvl2q"}
+        }"#
+        .parse()
+        .unwrap();
+        assert_eq!(
+            commit_did_collection(&commit),
+            Some(("did:plc:hdhoaan3xa3jiuq4fg4mefid", "fm.teal.feed.play"))
+        );
+
+        let account: JsonValue = r#"{
+            "did":"did:plc:hdhoaan3xa3jiuq4fg4mefid","time_us":1,"kind":"account",
+            "account":{"active":false,"did":"did:plc:hdhoaan3xa3jiuq4fg4mefid","status":"deleted"}
+        }"#
+        .parse()
+        .unwrap();
+        assert_eq!(commit_did_collection(&account), None);
     }
 
     #[test]

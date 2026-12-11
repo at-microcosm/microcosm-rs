@@ -11,7 +11,7 @@ use std::time;
 use tokio::runtime;
 use tokio_util::sync::CancellationToken;
 
-use constellation::consumer::consume;
+use constellation::consumer::{consume, Exclusion};
 use constellation::server::serve;
 #[cfg(feature = "rocks")]
 use constellation::storage::RocksStorage;
@@ -73,6 +73,9 @@ struct Args {
     /// Only request these Jetstream collections; supports 'foo.bar.*' wildcards
     #[arg(long, value_delimiter = ',')]
     link_from_collections: Vec<String>,
+    /// Drop commit events in a collection from a DID, as `<collection>:<did>` (repeatable, or comma-separated)
+    #[arg(long, value_delimiter = ',')]
+    exclude: Vec<Exclusion>,
 }
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -124,6 +127,7 @@ fn main() -> Result<()> {
     let collect_metrics = args.collect_metrics;
     let stay_alive = CancellationToken::new();
     let link_from_collections = args.link_from_collections;
+    let exclusions = args.exclude;
 
     match args.backend {
         StorageBackend::Memory => run(
@@ -138,6 +142,7 @@ fn main() -> Result<()> {
             collect_metrics,
             stay_alive,
             link_from_collections,
+            exclusions,
         ),
         #[cfg(feature = "rocks")]
         StorageBackend::Rocks => {
@@ -171,6 +176,7 @@ fn main() -> Result<()> {
                         collect_metrics,
                         stay_alive,
                         link_from_collections,
+                        exclusions,
                     );
                     eprintln!("run finished: {r:?}");
                     r
@@ -195,6 +201,7 @@ fn run(
     collect_metrics: bool,
     stay_alive: CancellationToken,
     link_from_collections: Vec<String>,
+    exclusions: Vec<Exclusion>,
 ) -> Result<()> {
     ctrlc::set_handler({
         let mut desperation: u8 = 0;
@@ -232,6 +239,7 @@ fn run(
                     stream,
                     staying_alive,
                     link_from_collections,
+                    exclusions,
                 ) {
                     eprintln!("jetstream finished with error: {e}");
                 }
@@ -387,6 +395,11 @@ fn describe_metrics() {
         "consumer_events_non_actionable",
         Unit::Count,
         "count of non-actionable events"
+    );
+    describe_counter!(
+        "consumer_events_excluded",
+        Unit::Count,
+        "commit events dropped by an --exclude (collection, did)"
     );
     describe_counter!(
         "consumer_events_actionable",
