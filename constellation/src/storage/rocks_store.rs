@@ -666,6 +666,77 @@ impl RocksStorage {
         Ok(())
     }
 
+    fn update_links(
+        &mut self,
+        record_id: &RecordId,
+        new_links: &[CollectedLink],
+        batch: &mut WriteBatch,
+    ) -> Result<()> {
+        let DidIdValue(did_id, _) =
+            self.did_id_table
+                .get_or_create_id_val(&self.db, batch, &record_id.did)?;
+        let rkey = RKey(record_id.rkey());
+        let record_link_key =
+            RecordLinkKey(did_id, Collection(record_id.collection()), rkey.clone());
+
+        // how many existing links from this record by target
+        let mut old_counts: HashMap<TargetId, usize> = HashMap::new();
+        if let Some(old) = self.get_record_link_targets(&record_link_key)? {
+            for RecordLinkTarget(_, target_id) in old.0 {
+                *old_counts.entry(target_id).or_default() += 1;
+            }
+        }
+
+        let mut new_targets = RecordLinkTargets::with_capacity(new_links.len());
+        let mut new_counts: HashMap<TargetId, usize> = HashMap::new();
+        let mut found_target_ids: HashMap<TargetKey, TargetId> = HashMap::new();
+        for CollectedLink { target, path } in new_links {
+            let target_key = TargetKey(
+                Target(target.clone().into_string()),
+                Collection(record_id.collection()),
+                RPath(path.clone()),
+            );
+            let target_id = if let Some(id) = found_target_ids.get(&target_key) {
+                *id
+            } else {
+                let id = self
+                    .target_id_table
+                    .get_or_create_id_val(&self.db, batch, &target_key)?;
+                found_target_ids.insert(target_key, id);
+                id
+            };
+            *new_counts.entry(target_id).or_default() += 1;
+            new_targets.add(RecordLinkTarget(RPath(path.clone()), target_id));
+        }
+
+        // whew. now make sure we avoid rewrites where the update didnt' change
+        // links by target
+        for (target_id, old_n) in &old_counts {
+            if new_counts.get(target_id) == Some(old_n) {
+                // no change
+                continue;
+            }
+            self.update_target_linkers(batch, target_id, |mut linkers| {
+                if !linkers.remove_linker(&did_id, &rkey) {
+                    eprintln!("bug? linked target was missing a link when updating links");
+                }
+                Some(linkers)
+            })?;
+        }
+        for (target_id, &new_n) in &new_counts {
+            if old_counts.get(target_id) == Some(&new_n) {
+                // no change
+                continue;
+            }
+            for _ in 0..new_n {
+                self.merge_target_linker(batch, target_id, &did_id, &rkey);
+            }
+        }
+
+        self.put_link_targets(batch, &record_link_key, &new_targets);
+        Ok(())
+    }
+
     fn remove_links(&mut self, record_id: &RecordId, batch: &mut WriteBatch) -> Result<()> {
         let Some(DidIdValue(linking_did_id, _)) =
             self.did_id_table.get_id_val(&self.db, &record_id.did)?
@@ -810,8 +881,7 @@ impl LinkStorage for RocksStorage {
                 record_id,
                 new_links,
             } => {
-                self.remove_links(record_id, &mut batch)?;
-                self.add_links(record_id, new_links, &mut batch)?;
+                self.update_links(record_id, new_links, &mut batch)?;
                 Some("update_links")
             }
             ActionableEvent::DeleteRecord(record_id) => {

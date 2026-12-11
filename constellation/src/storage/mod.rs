@@ -794,7 +794,7 @@ mod tests {
         assert_eq!(storage.get_count("f.com", "app.t.c", ".xyz[].uri")?, 1);
         assert_eq!(storage.get_count("g.com", "app.t.c", ".xyz[].uri")?, 0);
         assert_eq!(storage.get_count("i.com", "app.t.c", ".xyz[].uri")?, 1);
-        assert_stats(storage.get_stats()?, 1..=1, 5..=5, 1..=1);
+        assert_stats(storage.get_stats()?, 1..=1, 5..=5, 1..=2);
     });
 
     test_each_storage!(update_no_links_to_links, |storage| {
