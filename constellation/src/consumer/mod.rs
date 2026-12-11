@@ -6,15 +6,21 @@ use crate::{ActionableEvent, RecordId};
 use anyhow::Result;
 use jetstream::consume_jetstream;
 use jsonl_file::consume_jsonl_file;
-use metrics::{counter, histogram};
+use metrics::{counter, gauge, histogram};
 use microcosm_links::{did::parse_did, parse_any_link, record::walk_record, CollectedLink};
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 use tinyjson::JsonValue;
 use tokio_util::sync::CancellationToken;
+
+/// A finished event that took longer than this gets logged
+const SLOW_EVENT: Duration = Duration::from_millis(500);
+/// An event still running after this long gets logged, then again at each doubling
+const STUCK_EVENT: Duration = Duration::from_secs(10);
 
 #[expect(
     clippy::too_many_arguments,
@@ -69,6 +75,15 @@ pub fn consume(
         )
     };
 
+    // time_us of the event in `push` right now, 0 when idle
+    let in_flight = Arc::new(AtomicU64::new(0));
+    // nothing is ever sent: the watchdog stops when this is dropped
+    let (watchdog_stop, stop_rx) = flume::bounded::<()>(0);
+    let watchdog = thread::spawn({
+        let in_flight = in_flight.clone();
+        move || watch_in_flight(&in_flight, stop_rx)
+    });
+
     for update in receiver.iter() {
         if let Some((did, collection)) = commit_did_collection(&update)
             .filter(|&(did, collection)| exclusions.iter().any(|e| e.matches(did, collection)))
@@ -82,7 +97,14 @@ pub fn consume(
         }
         if let Some((action, ts)) = get_actionable(&update) {
             {
+                in_flight.store(ts, Ordering::Relaxed);
+                let t0 = Instant::now();
                 store.push(&action, fixture_cursor.unwrap_or(ts)).unwrap();
+                let took = t0.elapsed();
+                in_flight.store(0, Ordering::Relaxed);
+                if took > SLOW_EVENT {
+                    eprintln!("slow event: {took:?} at cursor {ts}: {action:?}");
+                }
                 qsize.store(receiver.len().try_into().unwrap(), Ordering::Relaxed);
             }
         } else {
@@ -90,7 +112,33 @@ pub fn consume(
         }
     }
 
+    drop(watchdog_stop);
+    watchdog.join().unwrap();
     consumer_handle.join().unwrap()
+}
+
+/// Reports an event that has been in `push` for a long time, while it's still running
+fn watch_in_flight(in_flight: &AtomicU64, stop: flume::Receiver<()>) {
+    // (cursor, when we first saw it in flight, when to next report it)
+    let mut current: Option<(u64, Instant, Duration)> = None;
+    while let Err(flume::RecvTimeoutError::Timeout) = stop.recv_timeout(Duration::from_secs(1)) {
+        let cursor = in_flight.load(Ordering::Relaxed);
+        if cursor == 0 {
+            current = None;
+        } else if !matches!(current, Some((c, ..)) if c == cursor) {
+            current = Some((cursor, Instant::now(), STUCK_EVENT));
+        }
+        let Some((cursor, since, next_report)) = &mut current else {
+            gauge!("consumer_in_flight_seconds").set(0.0);
+            continue;
+        };
+        let elapsed = since.elapsed();
+        gauge!("consumer_in_flight_seconds").set(elapsed.as_secs_f64());
+        if elapsed >= *next_report {
+            eprintln!("event at cursor {cursor} still processing after {elapsed:?}");
+            *next_report *= 2;
+        }
+    }
 }
 
 /// Drop commit events in one collection from one DID

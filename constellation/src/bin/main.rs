@@ -404,6 +404,11 @@ fn describe_metrics() {
         Unit::Count,
         "commit events dropped by an --exclude (collection, did)"
     );
+    describe_gauge!(
+        "consumer_in_flight_seconds",
+        Unit::Seconds,
+        "how long the event being written right now has been running, sampled every second"
+    );
     describe_counter!(
         "consumer_events_actionable",
         Unit::Count,
