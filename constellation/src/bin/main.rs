@@ -76,6 +76,9 @@ struct Args {
     /// Drop commit events in a collection from a DID, as `<collection>:<did>` (repeatable, or comma-separated)
     #[arg(long, value_delimiter = ',')]
     exclude: Vec<Exclusion>,
+    /// Size of rocksdb's block cache in MiB, which holds index blocks as well as data
+    #[arg(long, default_value_t = 4096)]
+    rocksdb_cache_mb: usize,
 }
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -101,7 +104,7 @@ fn main() -> Result<()> {
     #[cfg(feature = "rocks")]
     if args.print_cursor {
         let storage_dir = args.data.clone().unwrap_or("rocks.test".into());
-        let mut store = RocksStorage::open_readonly(storage_dir)?;
+        let mut store = RocksStorage::open_readonly(storage_dir, args.rocksdb_cache_mb)?;
         if let Some(cursor) = store.get_cursor()? {
             println!("cursor: {cursor}");
         } else {
@@ -148,7 +151,7 @@ fn main() -> Result<()> {
         StorageBackend::Rocks => {
             let storage_dir = args.data.clone().unwrap_or("rocks.test".into());
             println!("starting rocksdb...");
-            let mut rocks = RocksStorage::new(storage_dir)?;
+            let mut rocks = RocksStorage::new(storage_dir, args.rocksdb_cache_mb)?;
             if let Some(backup_dir) = args.backup {
                 let auto_backup = match (args.backup_interval, args.max_old_backups) {
                     (Some(interval_hrs), copies) => Some((interval_hrs, copies)),

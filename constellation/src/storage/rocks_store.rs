@@ -11,8 +11,9 @@ use microcosm_links::CollectedLink;
 use ratelimit::Ratelimiter;
 use rocksdb::backup::{BackupEngine, BackupEngineOptions};
 use rocksdb::{
-    AsColumnFamilyRef, ColumnFamilyDescriptor, DBWithThreadMode, IteratorMode, MergeOperands,
-    MultiThreaded, Options, PrefixRange, ReadOptions, WriteBatch,
+    AsColumnFamilyRef, BlockBasedIndexType, BlockBasedOptions, Cache, ColumnFamilyDescriptor,
+    DBWithThreadMode, IteratorMode, MergeOperands, MultiThreaded, Options, PrefixRange,
+    ReadOptions, WriteBatch,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -53,17 +54,30 @@ impl AsRocksValue for TargetIdRepairState {}
 impl ValueFromRocks for TargetIdRepairState {}
 
 // todo: actually understand and set these options probably better
-fn rocks_opts_base() -> Options {
+fn rocks_opts_base(cache: &Cache) -> Options {
     let mut opts = Options::default();
     opts.set_level_compaction_dynamic_level_bytes(true);
     opts.create_if_missing(true);
     opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
     opts.set_bottommost_compression_type(rocksdb::DBCompressionType::Zstd); // this probably doesn't work because it hasn't been enabled
                                                                             // TODO: actually enable the bottommost compression. but after other changes run for a bit in case zstd is cpu- or mem-expensive.
+
+    let mut block_opts = BlockBasedOptions::default();
+    // one fixed-size cache shared by every cf
+    block_opts.set_block_cache(cache);
+    // index blocks go in the cache instead of staying resident for every open sst
+    block_opts.set_cache_index_and_filter_blocks(true);
+    // partitioned index so only its small top level is pinned; partitions are evictable.
+    // only applies to newly-written ssts: older ones keep a single (now cached) index block.
+    block_opts.set_index_type(BlockBasedIndexType::TwoLevelIndexSearch);
+    block_opts.set_pin_top_level_index_and_filter(true);
+    block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true); // keep hot stuff pinned
+    opts.set_block_based_table_factory(&block_opts);
+
     opts
 }
-fn get_db_opts() -> Options {
-    let mut opts = rocks_opts_base();
+fn get_db_opts(cache: &Cache) -> Options {
+    let mut opts = rocks_opts_base(cache);
     opts.create_missing_column_families(true);
     opts.increase_parallelism(4); // todo: make configurable if anyone else actually runs a different instance. start at # of cores
                                   // consider doing optimize_level_style_compaction or optimize_universal_style_compaction
@@ -104,8 +118,8 @@ where
     Orig: KeyFromRocks,
     for<'a> &'a Orig: AsRocksKey,
 {
-    fn cf_descriptor(&self) -> ColumnFamilyDescriptor {
-        ColumnFamilyDescriptor::new(&self.name, rocks_opts_base())
+    fn cf_descriptor(&self, cache: &Cache) -> ColumnFamilyDescriptor {
+        ColumnFamilyDescriptor::new(&self.name, rocks_opts_base(cache))
     }
     fn init(self, db: &DBWithThreadMode<MultiThreaded>) -> Result<IdTable<Orig, IdVal>> {
         if db.cf_handle(&self.name).is_none() {
@@ -255,29 +269,37 @@ fn now() -> u64 {
 }
 
 impl RocksStorage {
-    pub fn new(path: impl AsRef<Path>) -> Result<Self> {
-        let me = RocksStorage::open_readmode(path, false)?;
+    /// `block_cache_mb` caps rocksdb's block cache, which holds index blocks as well as data
+    pub fn new(path: impl AsRef<Path>, block_cache_mb: usize) -> Result<Self> {
+        let me = RocksStorage::open_readmode(path, false, block_cache_mb)?;
         me.global_init()?;
         Ok(me)
     }
 
-    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self> {
-        RocksStorage::open_readmode(path, true)
+    /// `block_cache_mb` caps rocksdb's block cache, which holds index blocks as well as data
+    pub fn open_readonly(path: impl AsRef<Path>, block_cache_mb: usize) -> Result<Self> {
+        RocksStorage::open_readmode(path, true, block_cache_mb)
     }
 
-    fn open_readmode(path: impl AsRef<Path>, readonly: bool) -> Result<Self> {
+    fn open_readmode(
+        path: impl AsRef<Path>,
+        readonly: bool,
+        block_cache_mb: usize,
+    ) -> Result<Self> {
         let did_id_table = IdTable::setup(DID_IDS_CF);
         let target_id_table = IdTable::setup(TARGET_IDS_CF);
+
+        let cache = Cache::new_lru_cache(block_cache_mb * 2_usize.pow(20));
 
         // note: global stuff like jetstream cursor goes in the default cf
         // these are bonus extra cfs
         let cfs = vec![
             // id reference tables
-            did_id_table.cf_descriptor(),
-            target_id_table.cf_descriptor(),
+            did_id_table.cf_descriptor(&cache),
+            target_id_table.cf_descriptor(&cache),
             // the reverse links:
             ColumnFamilyDescriptor::new(TARGET_LINKERS_CF, {
-                let mut opts = rocks_opts_base();
+                let mut opts = rocks_opts_base(&cache);
                 opts.set_merge_operator_associative(
                     "merge_op_extend_did_ids",
                     Self::merge_op_extend_did_ids,
@@ -285,13 +307,13 @@ impl RocksStorage {
                 opts
             }),
             // unfortunately we also need forward links to handle deletes
-            ColumnFamilyDescriptor::new(LINK_TARGETS_CF, rocks_opts_base()),
+            ColumnFamilyDescriptor::new(LINK_TARGETS_CF, rocks_opts_base(&cache)),
         ];
 
         let db = if readonly {
             DBWithThreadMode::open_cf_descriptors_read_only(&get_db_read_opts(), path, cfs, false)?
         } else {
-            DBWithThreadMode::open_cf_descriptors(&get_db_opts(), path, cfs)?
+            DBWithThreadMode::open_cf_descriptors(&get_db_opts(&cache), path, cfs)?
         };
 
         let db = Arc::new(db);
@@ -1618,7 +1640,7 @@ mod tests {
 
     #[test]
     fn rocks_delete_iterator_regression() -> Result<()> {
-        let mut store = RocksStorage::new(tempdir()?)?;
+        let mut store = RocksStorage::new(tempdir()?, 8)?;
 
         // create a link from the deleter account
         store.push(
@@ -1679,7 +1701,7 @@ mod tests {
         impl KeyFromRocks for Key {}
         impl ValueFromRocks for Value {}
 
-        let data = RocksStorage::new(tempdir()?)?;
+        let data = RocksStorage::new(tempdir()?, 8)?;
         let cf = data.db.cf_handle(DID_IDS_CF).unwrap();
         let mut batch = WriteBatch::default();
 
@@ -1716,7 +1738,7 @@ mod tests {
     fn rocks_started_at_persists_across_opens() -> Result<()> {
         let dir = tempdir()?;
 
-        let mut store = RocksStorage::new(dir.path())?;
+        let mut store = RocksStorage::new(dir.path(), 8)?;
         store.push(
             &ActionableEvent::CreateLinks {
                 record_id: RecordId {
@@ -1736,7 +1758,7 @@ mod tests {
 
         std::thread::sleep(Duration::from_millis(5));
 
-        let store = RocksStorage::new(dir.path())?;
+        let store = RocksStorage::new(dir.path(), 8)?;
         let second = store.get_stats()?.started_at;
 
         assert_eq!(first, second, "STARTED_AT must not change across opens");
