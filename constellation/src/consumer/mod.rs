@@ -65,7 +65,7 @@ pub fn consume(
             );
         }
 
-        let (sender, receiver) = flume::bounded(1024);
+        let (sender, receiver) = flume::bounded(32_768);
         let cursor = store.get_cursor().unwrap();
         (
             receiver,
