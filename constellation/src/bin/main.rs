@@ -1,9 +1,9 @@
-use anyhow::{bail, Result};
+use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use metrics::{describe_counter, describe_gauge, describe_histogram, Unit};
 use metrics_exporter_prometheus::PrometheusBuilder;
 use std::net::SocketAddr;
-use std::num::NonZero;
+use std::num::{NonZero, NonZeroUsize};
 use std::path::PathBuf;
 use std::sync::{atomic::AtomicU32, Arc};
 use std::thread;
@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use constellation::consumer::{consume, Exclusion};
 use constellation::server::serve;
 #[cfg(feature = "rocks")]
-use constellation::storage::RocksStorage;
+use constellation::storage::{rocks_backup, RocksStorage};
 use constellation::storage::{LinkReader, LinkStorage, MemStorage, StorageStats};
 
 const MONITOR_INTERVAL: time::Duration = time::Duration::from_secs(15);
@@ -49,15 +49,58 @@ struct Args {
     /// Serve a did:web document for this domain
     #[arg(long)]
     did_web_domain: Option<String>,
-    /// Initiate a database backup into this dir, if supported by the storage
+    /// Enable backups, pushing to this s3-compatible endpoint
+    ///
+    /// for virtual-hosted style buckets like tigris, include the bucket in the
+    /// hostname: `--backup-endpoint https://constellation.t3.storage.dev`
     #[arg(long)]
-    backup: Option<PathBuf>,
-    /// Start a background task to take backups every N hours
-    #[arg(long)]
-    backup_interval: Option<u64>,
-    /// Keep at most this many backups purging oldest first, requires --backup-interval
-    #[arg(long)]
-    max_old_backups: Option<usize>,
+    backup_endpoint: Option<String>,
+    /// Bucket name for backups
+    ///
+    /// only for path-style buckets (minio, localstack). see --backup-endpoint.
+    #[arg(long, requires = "backup_endpoint")]
+    backup_bucket: Option<String>,
+    /// Prefix within the bucket
+    #[arg(long, requires = "backup_endpoint", default_value = "")]
+    backup_prefix: String,
+    /// How often to push a backup, eg. `6h`
+    ///
+    /// waits from the end of the previous backup
+    #[arg(
+        long,
+        requires = "backup_endpoint",
+        default_value = "8h",
+        value_parser = parse_human_duration
+    )]
+    backup_interval: humantime::Duration,
+    /// Delay before first backup (default: one --backup-interval)
+    #[arg(long, requires = "backup_endpoint")]
+    backup_initial_delay: Option<humantime::Duration>,
+    /// Retain N-most-recent backups after a successful new backup
+    #[arg(long, requires = "backup_endpoint")]
+    backup_retain: Option<NonZeroUsize>,
+    /// Local checkpoint dir (default: `<data>/backup-checkpoint`)
+    ///
+    /// Checkpoints on the same filesystem are cheap hard-links. Costs minimal
+    /// extra disk usage while a backup is in flight on unix (see eat-rocks).
+    #[arg(long, requires = "backup_endpoint")]
+    backup_checkpoint_dir: Option<PathBuf>,
+    /// Object storage secret access key
+    #[arg(
+        long,
+        env = "AWS_ACCESS_KEY_ID",
+        hide_env_values = true,
+        requires = "backup_secret_access_key"
+    )]
+    backup_access_key_id: Option<String>,
+    /// Object storage access key id
+    #[arg(
+        long,
+        env = "AWS_SECRET_ACCESS_KEY",
+        hide_env_values = true,
+        requires = "backup_access_key_id"
+    )]
+    backup_secret_access_key: Option<String>,
     /// Saved jsonl from jetstream to use instead of a live subscription
     #[arg(short, long)]
     fixture: Option<PathBuf>,
@@ -88,6 +131,11 @@ enum StorageBackend {
     Rocks,
 }
 
+fn parse_human_duration(s: &str) -> Result<humantime::Duration, String> {
+    s.parse()
+        .map_err(|e: humantime::DurationError| e.to_string())
+}
+
 fn jetstream_url(provided: &str) -> String {
     match provided {
         "us-east-1" => "wss://jetstream1.us-east.bsky.network/subscribe".into(),
@@ -99,6 +147,14 @@ fn jetstream_url(provided: &str) -> String {
 }
 
 fn main() -> Result<()> {
+    // TODO: most of constellation still just stdout/err-prints
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
     let args = Args::parse();
 
     #[cfg(feature = "rocks")]
@@ -151,14 +207,30 @@ fn main() -> Result<()> {
         StorageBackend::Rocks => {
             let storage_dir = args.data.clone().unwrap_or("rocks.test".into());
             println!("starting rocksdb...");
-            let mut rocks = RocksStorage::new(storage_dir, args.rocksdb_cache_mb)?;
-            if let Some(backup_dir) = args.backup {
-                let auto_backup = match (args.backup_interval, args.max_old_backups) {
-                    (Some(interval_hrs), copies) => Some((interval_hrs, copies)),
+            let mut rocks = RocksStorage::new(&storage_dir, args.rocksdb_cache_mb)?;
+            if let Some(ref endpoint) = args.backup_endpoint {
+                let checkpoint_dir = args
+                    .backup_checkpoint_dir
+                    .clone()
+                    .unwrap_or_else(|| rocks_backup::default_checkpoint_dir(&storage_dir));
+                let keys = match (&args.backup_access_key_id, &args.backup_secret_access_key) {
+                    (Some(key_id), Some(secret)) => Some((key_id.as_str(), secret.as_str())),
                     (None, None) => None,
-                    (None, Some(_)) => bail!("invalid backup config: --max-old-backups requires --backup-interval to be configured"),
+                    _ => unreachable!("clap `requires` ensures both or neither"),
                 };
-                rocks.start_backup(backup_dir, auto_backup, stay_alive.clone())?;
+                let config = rocks_backup::BackupConfig {
+                    store: rocks_backup::s3_store(endpoint, args.backup_bucket.as_deref(), keys)?,
+                    prefix: args.backup_prefix.clone(),
+                    checkpoint_dir,
+                    interval: args.backup_interval.into(),
+                    initial_delay: args.backup_initial_delay.map(Into::into),
+                    retain: args.backup_retain,
+                };
+                println!(
+                    "backups on: {endpoint:?}, prefix {:?}, every {}, retaining {:?}, checkpoint dir {:?}",
+                    config.prefix, args.backup_interval, config.retain, config.checkpoint_dir,
+                );
+                rocks.start_backup(config, stay_alive.clone())?;
             }
             println!("rocks ready.");
             std::thread::scope(|s| {
@@ -445,6 +517,31 @@ fn describe_metrics() {
             "storage_rocksdb_delete_account_ops",
             Unit::Count,
             "total batched ops for account deletions"
+        );
+        describe_counter!(
+            "backup_pushes_total",
+            Unit::Count,
+            "backup rounds (checkpoint + push), by result"
+        );
+        describe_counter!(
+            "backup_uploaded_bytes_total",
+            Unit::Bytes,
+            "bytes uploaded by backup pushes (excludes files reused from earlier backups)"
+        );
+        describe_gauge!(
+            "backup_last_success_unix",
+            Unit::Seconds,
+            "unix time of the last successful backup push"
+        );
+        describe_gauge!(
+            "backup_last_push_seconds",
+            Unit::Seconds,
+            "duration of the last successful backup push"
+        );
+        describe_gauge!(
+            "backup_last_peak_orphaned_bytes",
+            Unit::Bytes,
+            "most disk held by checkpoint ssts that rocks had already deleted, during the last successful push"
         );
     }
 }

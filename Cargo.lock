@@ -861,17 +861,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
-name = "clocksource"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "46a4f8c23584e9dc6e40de1406e8c776ae727c49f7cb85c0bb23fb8c2096f7e0"
-dependencies = [
- "libc",
- "time",
- "winapi",
-]
-
-[[package]]
 name = "cmake"
 version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -953,6 +942,7 @@ dependencies = [
  "flume",
  "fs4 0.12.0",
  "headers-accept",
+ "humantime",
  "mediatype",
  "metrics",
  "metrics-exporter-prometheus 0.18.3",
@@ -960,7 +950,7 @@ dependencies = [
  "metrics-util",
  "microcosm-links",
  "num-format",
- "ratelimit",
+ "object_store",
  "rocksdb",
  "serde",
  "serde_json",
@@ -1493,12 +1483,14 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "eat-rocks"
-version = "0.2.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39085e0daac22aea54faf9c0b92d5a391143cc24f9b2fee8fac4cf2fdc56f7b2"
+checksum = "05d6675ea6ac1071af9a281291df667b2cd628dc0534415d15c88319785a0468"
 dependencies = [
+ "chrono",
  "crc32c",
  "futures",
+ "hex",
  "object_store",
  "thiserror 2.0.21",
  "tokio",
@@ -4443,17 +4435,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5da7e78a036ce858e8d55b7e7dc8ba3a88b78350fd2155d3591bbd966b58589e"
 dependencies = [
  "rustversion",
-]
-
-[[package]]
-name = "ratelimit"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5dc94ed8e3de45f6d8d052869d48c0dbeebcaa7a6c345ec7f0f917e10347428e"
-dependencies = [
- "clocksource",
- "parking_lot",
- "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -1,3 +1,4 @@
+use super::rocks_backup::{check_checkpoint_dir, run_backup_loop, BackupConfig, BackupSetupError};
 use super::{
     ActionableEvent, LinkReader, LinkStorage, ManyToManyCursor, Order, PagedAppendingCollection,
     PagedOrderedCollection, StorageStats,
@@ -8,8 +9,6 @@ use anyhow::{anyhow, bail, Result};
 use bincode::Options as BincodeOptions;
 use metrics::{counter, histogram};
 use microcosm_links::CollectedLink;
-use ratelimit::Ratelimiter;
-use rocksdb::backup::{BackupEngine, BackupEngineOptions};
 use rocksdb::{
     AsColumnFamilyRef, BlockBasedIndexType, BlockBasedOptions, Cache, ColumnFamilyDescriptor,
     DBWithThreadMode, IteratorMode, MergeOperands, MultiThreaded, Options, PrefixRange,
@@ -21,13 +20,13 @@ use tokio_util::sync::CancellationToken;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::marker::PhantomData;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 static DID_IDS_CF: &str = "did_ids";
 static TARGET_IDS_CF: &str = "target_ids";
@@ -95,7 +94,7 @@ pub struct RocksStorage {
     did_id_table: IdTable<Did, DidIdValue>,
     target_id_table: IdTable<TargetKey, TargetId>,
     is_writer: bool,
-    backup_task: Arc<Option<thread::JoinHandle<Result<()>>>>,
+    backup_task: Arc<Option<thread::JoinHandle<()>>>,
 }
 
 trait IdTableValue: ValueFromRocks + Clone {
@@ -347,97 +346,13 @@ impl RocksStorage {
 
     pub fn start_backup(
         &mut self,
-        path: PathBuf,
-        auto: Option<(u64, Option<usize>)>,
+        config: BackupConfig,
         stay_alive: CancellationToken,
-    ) -> Result<()> {
-        let task = if let Some((interval_hrs, copies)) = auto {
-            eprintln!("backups: starting background task...");
-            self.backup_task(path, interval_hrs, copies, stay_alive)
-        } else {
-            eprintln!("backups: starting a one-off backup...");
-            thread::spawn({
-                let db = self.db.clone();
-                move || Self::do_backup(db, path)
-            })
-        };
-        self.backup_task = Arc::new(Some(task));
-        Ok(())
-    }
-
-    fn backup_task(
-        &self,
-        path: PathBuf,
-        interval_hrs: u64,
-        copies: Option<usize>,
-        stay_alive: CancellationToken,
-    ) -> std::thread::JoinHandle<Result<()>> {
+    ) -> Result<(), BackupSetupError> {
+        check_checkpoint_dir(self.db.path(), &config.checkpoint_dir)?;
         let db = self.db.clone();
-        thread::spawn(move || {
-            let limit =
-                Ratelimiter::builder(1, Duration::from_secs(interval_hrs * 60 * 60)).build()?;
-            let minimum_sleep = Duration::from_secs(1);
-
-            'quit: loop {
-                if let Err(sleep) = limit.try_wait() {
-                    eprintln!("backups: background: next backup scheduled in {sleep:?}");
-                    let waiting = Instant::now();
-                    loop {
-                        let remaining = sleep - waiting.elapsed();
-                        if stay_alive.is_cancelled() {
-                            break 'quit;
-                        } else if remaining <= Duration::ZERO {
-                            break;
-                        } else if remaining < minimum_sleep {
-                            thread::sleep(remaining);
-                            break;
-                        } else {
-                            thread::sleep(minimum_sleep);
-                        }
-                    }
-                }
-                eprintln!("backups: background: starting backup...");
-                if let Err(e) = Self::do_backup(db.clone(), &path) {
-                    eprintln!("backups: background: backup failed: {e:?}");
-                    // todo: metrics
-                } else {
-                    eprintln!("backups: background: backup succeeded yay");
-                }
-                if let Some(copies) = copies {
-                    eprintln!("backups: background: trimming to {copies} saved backups...");
-                    if let Err(e) = Self::trim_backups(copies, &path) {
-                        eprintln!("backups: background: failed to trim backups: {e:?}");
-                    } else {
-                        eprintln!("backups: background: trimming worked!")
-                    }
-                }
-            }
-
-            Ok(())
-        })
-    }
-
-    fn do_backup(db: Arc<DBWithThreadMode<MultiThreaded>>, path: impl AsRef<Path>) -> Result<()> {
-        let mut engine =
-            BackupEngine::open(&BackupEngineOptions::new(path)?, &rocksdb::Env::new()?)?;
-        eprintln!("backups: starting backup...");
-        let t0 = Instant::now();
-        if let Err(e) = engine.create_new_backup(&db) {
-            eprintln!("backups: oh no, backup failed: {e:?}");
-        } else {
-            eprintln!("backups: yay, backup worked?");
-        }
-        eprintln!(
-            "backups: backup finished after {:.2}s",
-            t0.elapsed().as_secs_f32()
-        );
-        Ok(())
-    }
-
-    fn trim_backups(num_backups_to_keep: usize, path: impl AsRef<Path>) -> Result<()> {
-        let mut engine =
-            BackupEngine::open(&BackupEngineOptions::new(path)?, &rocksdb::Env::new()?)?;
-        engine.purge_old_backups(num_backups_to_keep)?;
+        let task = thread::spawn(move || run_backup_loop(db, config, stay_alive));
+        self.backup_task = Arc::new(Some(task));
         Ok(())
     }
 
@@ -1706,6 +1621,7 @@ mod tests {
     use super::super::ActionableEvent;
     use super::*;
     use microcosm_links::Link;
+    use std::time::Duration;
     use tempfile::tempdir;
 
     #[test]
