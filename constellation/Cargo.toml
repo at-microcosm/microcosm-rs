@@ -13,10 +13,11 @@ axum-metrics = "0.2"
 bincode = "1.3.3"
 clap = { workspace = true }
 ctrlc = "3.4.5"
-eat-rocks = { version = "0.2.0", optional = true, features = ["easy"] }
+eat-rocks = { version = "0.5.1", optional = true, features = ["easy"] }
 flume = { version = "0.11.1", default-features = false }
 fs4 = { version = "0.12.0", features = ["sync"] }
 headers-accept = "0.1.4"
+humantime = "2"
 microcosm-links = { path = "../links" }
 mediatype = "0.19.18"
 metrics = { workspace = true }
@@ -24,7 +25,7 @@ metrics-exporter-prometheus = { workspace = true }
 metrics-process = "2.4.0"
 metrics-util = { workspace = true }
 num-format = "0.4.4"
-ratelimit = "0.10.0"
+object_store = { version = "0.13", optional = true, features = ["aws"] }
 rocksdb = { version = "0.23.0", optional = true }
 serde = { version = "1.0.215", features = ["derive"] }
 serde_json = "1.0.139"
@@ -50,4 +51,4 @@ tempfile = "3.15.0"
 
 [features]
 default = ["rocks"]
-rocks = ["dep:rocksdb", "dep:eat-rocks"]
+rocks = ["dep:rocksdb", "dep:eat-rocks", "dep:object_store"]
