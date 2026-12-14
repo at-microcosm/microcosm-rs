@@ -11,8 +11,8 @@ use metrics::{counter, histogram};
 use microcosm_links::CollectedLink;
 use rocksdb::{
     AsColumnFamilyRef, BlockBasedIndexType, BlockBasedOptions, Cache, ColumnFamilyDescriptor,
-    DBWithThreadMode, IteratorMode, MergeOperands, MultiThreaded, Options, PrefixRange,
-    ReadOptions, WriteBatch,
+    DBWithThreadMode, IteratorMode, LruCacheOptions, MergeOperands, MultiThreaded, Options,
+    PrefixRange, ReadOptions, WriteBatch,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -39,6 +39,9 @@ static STARTED_AT_KEY: &str = "jetstream_first_cursor";
 static TARGET_ID_REPAIR_STATE_KEY: &str = "target_id_table_repair_state";
 
 static COZY_FIRST_CURSOR: u64 = 1_738_083_600_000_000; // constellation.microcosm.blue started
+
+/// 2^n shards for block cache
+const BLOCK_CACHE_SHARD_BITS: i32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct TargetIdRepairState {
@@ -294,7 +297,15 @@ impl RocksStorage {
         let did_id_table = IdTable::setup(DID_IDS_CF);
         let target_id_table = IdTable::setup(TARGET_IDS_CF);
 
-        let cache = Cache::new_lru_cache(block_cache_mb * 2_usize.pow(20));
+        let cache = Cache::new_lru_cache_opts(&{
+            let mut cache_opts = LruCacheOptions::default();
+            cache_opts.set_capacity(block_cache_mb * 2_usize.pow(20));
+            // currently we have some huge values (high-N backlink lists), which
+            // can bump out most of a cache at default shard counts (64), so we
+            // risk a bit more contention for more cache eviction headroom.
+            cache_opts.set_num_shard_bits(BLOCK_CACHE_SHARD_BITS);
+            cache_opts
+        });
 
         // note: global stuff like jetstream cursor goes in the default cf
         // these are bonus extra cfs
@@ -484,7 +495,13 @@ impl RocksStorage {
         F: FnOnce(TargetLinkers) -> Option<TargetLinkers>,
     {
         let cf = self.db.cf_handle(TARGET_LINKERS_CF).unwrap();
-        let existing_linkers = self.get_target_linkers(target_id)?;
+        // don't cache the read since we're going to rewrite it immediately
+        let mut read_opts = ReadOptions::default();
+        read_opts.fill_cache(false);
+        let existing_linkers = match self.db.get_cf_opt(&cf, _rk(target_id), &read_opts)? {
+            Some(bytes) => _vr(&bytes)?,
+            None => TargetLinkers::default(),
+        };
         let Some(new_linkers) = update(existing_linkers) else {
             return Ok(false);
         };
