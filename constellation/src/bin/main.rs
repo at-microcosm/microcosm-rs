@@ -122,6 +122,9 @@ struct Args {
     /// Size of rocksdb's block cache in MiB, which holds index blocks as well as data
     #[arg(long, default_value_t = 4096)]
     rocksdb_cache_mb: usize,
+    /// enable rocksdb statistics
+    #[arg(long)]
+    rocksdb_statistics: bool,
 }
 
 #[derive(Debug, Clone, ValueEnum)]
@@ -207,7 +210,8 @@ fn main() -> Result<()> {
         StorageBackend::Rocks => {
             let storage_dir = args.data.clone().unwrap_or("rocks.test".into());
             println!("starting rocksdb...");
-            let mut rocks = RocksStorage::new(&storage_dir, args.rocksdb_cache_mb)?;
+            let mut rocks =
+                RocksStorage::new(&storage_dir, args.rocksdb_cache_mb, args.rocksdb_statistics)?;
             if let Some(ref endpoint) = args.backup_endpoint {
                 let checkpoint_dir = args
                     .backup_checkpoint_dir

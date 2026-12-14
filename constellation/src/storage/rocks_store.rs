@@ -75,11 +75,13 @@ fn rocks_opts_base(cache: &Cache) -> Options {
 
     opts
 }
-fn get_db_opts(cache: &Cache) -> Options {
+fn get_db_opts(cache: &Cache, statistics: bool) -> Options {
     let mut opts = rocks_opts_base(cache);
     opts.create_missing_column_families(true);
-    opts.increase_parallelism(4); // todo: make configurable if anyone else actually runs a different instance. start at # of cores
-                                  // consider doing optimize_level_style_compaction or optimize_universal_style_compaction
+    if statistics {
+        opts.enable_statistics();
+    }
+    opts.increase_parallelism(4); // todo: make configurable
     opts
 }
 fn get_db_read_opts() -> Options {
@@ -268,22 +270,26 @@ fn now() -> u64 {
 }
 
 impl RocksStorage {
-    /// `block_cache_mb` caps rocksdb's block cache, which holds index blocks as well as data
-    pub fn new(path: impl AsRef<Path>, block_cache_mb: usize) -> Result<Self> {
-        let me = RocksStorage::open_readmode(path, false, block_cache_mb)?;
+    /// open the db
+    ///
+    /// `block_cache_mb`: rocksdb block cache size (shared by all cfs)
+    /// `statistics`: rocksdb writes stats to LOG (small overhead)
+    pub fn new(path: impl AsRef<Path>, block_cache_mb: usize, statistics: bool) -> Result<Self> {
+        let me = RocksStorage::open_readmode(path, false, block_cache_mb, statistics)?;
         me.global_init()?;
         Ok(me)
     }
 
     /// `block_cache_mb` caps rocksdb's block cache, which holds index blocks as well as data
     pub fn open_readonly(path: impl AsRef<Path>, block_cache_mb: usize) -> Result<Self> {
-        RocksStorage::open_readmode(path, true, block_cache_mb)
+        RocksStorage::open_readmode(path, true, block_cache_mb, false)
     }
 
     fn open_readmode(
         path: impl AsRef<Path>,
         readonly: bool,
         block_cache_mb: usize,
+        statistics: bool,
     ) -> Result<Self> {
         let did_id_table = IdTable::setup(DID_IDS_CF);
         let target_id_table = IdTable::setup(TARGET_IDS_CF);
@@ -312,7 +318,7 @@ impl RocksStorage {
         let db = if readonly {
             DBWithThreadMode::open_cf_descriptors_read_only(&get_db_read_opts(), path, cfs, false)?
         } else {
-            DBWithThreadMode::open_cf_descriptors(&get_db_opts(&cache), path, cfs)?
+            DBWithThreadMode::open_cf_descriptors(&get_db_opts(&cache, statistics), path, cfs)?
         };
 
         let db = Arc::new(db);
@@ -1626,7 +1632,7 @@ mod tests {
 
     #[test]
     fn rocks_delete_iterator_regression() -> Result<()> {
-        let mut store = RocksStorage::new(tempdir()?, 8)?;
+        let mut store = RocksStorage::new(tempdir()?, 8, false)?;
 
         // create a link from the deleter account
         store.push(
@@ -1687,7 +1693,7 @@ mod tests {
         impl KeyFromRocks for Key {}
         impl ValueFromRocks for Value {}
 
-        let data = RocksStorage::new(tempdir()?, 8)?;
+        let data = RocksStorage::new(tempdir()?, 8, false)?;
         let cf = data.db.cf_handle(DID_IDS_CF).unwrap();
         let mut batch = WriteBatch::default();
 
@@ -1724,7 +1730,7 @@ mod tests {
     fn rocks_started_at_persists_across_opens() -> Result<()> {
         let dir = tempdir()?;
 
-        let mut store = RocksStorage::new(dir.path(), 8)?;
+        let mut store = RocksStorage::new(dir.path(), 8, false)?;
         store.push(
             &ActionableEvent::CreateLinks {
                 record_id: RecordId {
@@ -1744,7 +1750,7 @@ mod tests {
 
         std::thread::sleep(Duration::from_millis(5));
 
-        let store = RocksStorage::new(dir.path(), 8)?;
+        let store = RocksStorage::new(dir.path(), 8, false)?;
         let second = store.get_stats()?.started_at;
 
         assert_eq!(first, second, "STARTED_AT must not change across opens");

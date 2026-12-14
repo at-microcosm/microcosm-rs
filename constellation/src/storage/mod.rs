@@ -187,7 +187,7 @@ mod tests {
                     println!("=> testing with rocksdb backend");
                     let rocks_db_path = tempfile::tempdir()?;
                     #[allow(unused_mut)]
-                    let mut $storage_label = RocksStorage::new(rocks_db_path.path(), 8)?;
+                    let mut $storage_label = RocksStorage::new(rocks_db_path.path(), 8, false)?;
                     $test_code
                 }
 
