@@ -13,7 +13,7 @@ axum-metrics = "0.2"
 bincode = "1.3.3"
 clap = { workspace = true }
 ctrlc = "3.4.5"
-eat-rocks = { version = "0.5.1", optional = true, features = ["easy"] }
+eat-rocks = { version = "0.5.2", optional = true, features = ["easy"] }
 flume = { version = "0.11.1", default-features = false }
 fs4 = { version = "0.12.0", features = ["sync"] }
 headers-accept = "0.1.4"

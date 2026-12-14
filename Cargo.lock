@@ -1483,9 +1483,9 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "eat-rocks"
-version = "0.5.1"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05d6675ea6ac1071af9a281291df667b2cd628dc0534415d15c88319785a0468"
+checksum = "345a28902f24cc1823fe35f35066642c8b2b47ef818cf3d181d8b018a2a63f97"
 dependencies = [
  "chrono",
  "crc32c",
