@@ -677,6 +677,46 @@ mod tests {
         assert_stats(storage.get_stats()?, 1..=2, 2..=2, 1..=1);
     });
 
+    test_each_storage!(
+        delete_account_with_many_records_linking_same_target,
+        |storage| {
+            for rkey in ["A", "B", "C"] {
+                storage.push(
+                    &ActionableEvent::CreateLinks {
+                        record_id: RecordId {
+                            did: "did:plc:asdf".into(),
+                            collection: "app.t.c".into(),
+                            rkey: rkey.into(),
+                        },
+                        links: vec![CollectedLink {
+                            target: Link::Uri("a.com".into()),
+                            path: ".abc.uri".into(),
+                        }],
+                    },
+                    0,
+                )?;
+            }
+            storage.push(
+                &ActionableEvent::CreateLinks {
+                    record_id: RecordId {
+                        did: "did:plc:fdsa".into(),
+                        collection: "app.t.c".into(),
+                        rkey: "A".into(),
+                    },
+                    links: vec![CollectedLink {
+                        target: Link::Uri("a.com".into()),
+                        path: ".abc.uri".into(),
+                    }],
+                },
+                0,
+            )?;
+            assert_eq!(storage.get_count("a.com", "app.t.c", ".abc.uri")?, 4);
+
+            storage.push(&ActionableEvent::DeleteAccount("did:plc:asdf".into()), 0)?;
+            assert_eq!(storage.get_count("a.com", "app.t.c", ".abc.uri")?, 1);
+        }
+    );
+
     test_each_storage!(multi_link, |storage| {
         storage.push(
             &ActionableEvent::CreateLinks {

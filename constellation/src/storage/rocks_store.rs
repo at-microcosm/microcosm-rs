@@ -741,20 +741,43 @@ impl RocksStorage {
         // TODO: queue a background delete task or whatever
         // TODO: test delete account with more links than chunk size
         let stuff: Vec<_> = self.iter_links_for_did_id(&did_id).collect();
+
+        // group our links by target so we only rewrite the target set once (also means the read is valid)
+        let mut rkeys_by_target: BTreeMap<TargetId, HashSet<RKey>> = BTreeMap::new();
+        for (RecordLinkKey(_, _, rkey), links) in &stuff {
+            for RecordLinkTarget(_, target_id) in &links.0 {
+                rkeys_by_target
+                    .entry(*target_id)
+                    .or_default()
+                    .insert(rkey.clone());
+            }
+        }
+
+        // crash/chunk safety: remove linkers before forward links
+        let rkeys_by_target: Vec<_> = rkeys_by_target.into_iter().collect();
+        for chunk in rkeys_by_target.chunks(1024) {
+            let mut mini_batch = WriteBatch::default();
+            for (target_id, rkeys) in chunk {
+                self.update_target_linkers(&mut mini_batch, target_id, |mut linkers| {
+                    let found = linkers.remove_linkers(&did_id, rkeys);
+                    if found < rkeys.len() {
+                        eprintln!(
+                            "bug? could not find {} of {} linkers when removing links while deleting an account",
+                            rkeys.len() - found,
+                            rkeys.len(),
+                        );
+                    }
+                    (found > 0).then_some(linkers)
+                })?;
+            }
+            total_batched_ops += mini_batch.len();
+            self.db.write(mini_batch)?; // todo
+        }
+
         for chunk in stuff.chunks(1024) {
             let mut mini_batch = WriteBatch::default();
-
-            for (record_link_key, links) in chunk {
+            for (record_link_key, _) in chunk {
                 self.delete_record_link(&mut mini_batch, record_link_key); // _could_ use delete range here instead of individual deletes, but since we have to scan anyway it's not obvious if it's better
-
-                for RecordLinkTarget(_, target_link_id) in links.0.iter() {
-                    self.update_target_linkers(&mut mini_batch, target_link_id, |mut linkers| {
-                        if !linkers.remove_linker(&did_id, &record_link_key.2) {
-                            eprintln!("bug? could not find linker when removing links while deleting an account");
-                        }
-                        Some(linkers)
-                    })?;
-                }
             }
             total_batched_ops += mini_batch.len();
             self.db.write(mini_batch)?; // todo
@@ -1536,7 +1559,7 @@ pub struct Collection(pub String);
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct RPath(pub String);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RKey(pub String);
 
 impl RKey {
@@ -1596,6 +1619,21 @@ impl TargetLinkers {
             removed = true;
         }
         removed
+    }
+    /// remove every entry for any of these linking records from one account.
+    ///
+    /// returns how many of the `rkeys` had at least one entry
+    fn remove_linkers(&mut self, did: &DidId, rkeys: &HashSet<RKey>) -> usize {
+        let mut found = HashSet::new();
+        for entry in self
+            .0
+            .iter_mut()
+            .filter(|(d, r)| d == did && rkeys.contains(r))
+        {
+            let (_, rkey) = std::mem::replace(entry, (DidId::empty(), RKey::empty()));
+            found.insert(rkey);
+        }
+        found.len()
     }
     pub fn count(&self) -> (u64, u64) {
         // (linkers, deleted links)
