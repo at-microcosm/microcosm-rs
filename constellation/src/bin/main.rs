@@ -17,6 +17,10 @@ use constellation::server::serve;
 use constellation::storage::{rocks_backup, RocksStorage};
 use constellation::storage::{LinkReader, LinkStorage, MemStorage, StorageStats};
 
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 const MONITOR_INTERVAL: time::Duration = time::Duration::from_secs(15);
 
 /// Aggregate links in the at-mosphere

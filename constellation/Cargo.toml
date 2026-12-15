@@ -26,7 +26,7 @@ metrics-process = "2.4.0"
 metrics-util = { workspace = true }
 num-format = "0.4.4"
 object_store = { version = "0.13", optional = true, features = ["aws"] }
-rocksdb = { version = "0.23.0", optional = true }
+rocksdb = { version = "0.25.0", optional = true, features = ["jemalloc"] }
 serde = { version = "1.0.215", features = ["derive"] }
 serde_json = "1.0.139"
 serde_with = { version = "3.12.0", features = ["hex"] }
@@ -37,6 +37,9 @@ tower-http = { version = "0.6.2", features = ["cors"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 zstd = "0.13.2"
+
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = "0.7"
 
 [dependencies.tokio]
 version = "1.44"
