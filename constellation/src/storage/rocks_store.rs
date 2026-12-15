@@ -1,4 +1,5 @@
 use super::rocks_backup::{check_checkpoint_dir, run_backup_loop, BackupConfig, BackupSetupError};
+use super::rocks_linkers_merge_op;
 use super::{
     ActionableEvent, LinkReader, LinkStorage, ManyToManyCursor, Order, PagedAppendingCollection,
     PagedOrderedCollection, StorageStats,
@@ -11,8 +12,8 @@ use metrics::{counter, histogram};
 use microcosm_links::CollectedLink;
 use rocksdb::{
     AsColumnFamilyRef, BlockBasedIndexType, BlockBasedOptions, Cache, ColumnFamilyDescriptor,
-    DBWithThreadMode, IteratorMode, LruCacheOptions, MergeOperands, MultiThreaded, Options,
-    PrefixRange, ReadOptions, WriteBatch,
+    DBWithThreadMode, IteratorMode, LruCacheOptions, MultiThreaded, Options, PrefixRange,
+    ReadOptions, WriteBatch,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
@@ -316,9 +317,10 @@ impl RocksStorage {
             // the reverse links:
             ColumnFamilyDescriptor::new(TARGET_LINKERS_CF, {
                 let mut opts = rocks_opts_base(&cache);
-                opts.set_merge_operator_associative(
+                opts.set_merge_operator(
                     "merge_op_extend_did_ids",
-                    Self::merge_op_extend_did_ids,
+                    rocks_linkers_merge_op::full_merge_op,
+                    rocks_linkers_merge_op::partial_merge_op,
                 );
                 opts
             }),
@@ -371,46 +373,6 @@ impl RocksStorage {
         let task = thread::spawn(move || run_backup_loop(db, config, stay_alive));
         self.backup_task = Arc::new(Some(task));
         Ok(())
-    }
-
-    fn merge_op_extend_did_ids(
-        key: &[u8],
-        existing: Option<&[u8]>,
-        operands: &MergeOperands,
-    ) -> Option<Vec<u8>> {
-        let mut linkers: Vec<_> = if let Some(existing_bytes) = existing {
-            match _vr(existing_bytes) {
-                Ok(TargetLinkers(mut existing_linkers)) => {
-                    existing_linkers.reserve(operands.len());
-                    existing_linkers
-                }
-                Err(e) => {
-                    eprintln!("bug? could not deserialize existing target linkers: {e:?}. key={key:?}. continuing, but data will be lost!");
-                    if existing_bytes.len() < 1000 {
-                        eprintln!("dropping: {existing_bytes:?}");
-                    } else {
-                        eprintln!("(too long to print)");
-                    }
-                    Vec::with_capacity(operands.len())
-                }
-            }
-        } else {
-            Vec::with_capacity(operands.len())
-        };
-        for new_linkers in operands {
-            match _vr(new_linkers) {
-                Ok(TargetLinkers(new_linkers)) => linkers.extend(new_linkers),
-                Err(e) => {
-                    eprintln!("bug? could not deserialize new target linkers: {e:?}. key={key:?}. continuing, but data will be lost!");
-                    if new_linkers.len() < 1000 {
-                        eprintln!("skipping: {new_linkers:?}");
-                    } else {
-                        eprintln!("(too long to print)");
-                    }
-                }
-            }
-        }
-        Some(_rv(&TargetLinkers(linkers)))
     }
 
     fn prefix_iter_cf<K, V, CF, P>(
@@ -1559,21 +1521,21 @@ pub struct Collection(pub String);
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct RPath(pub String);
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RKey(pub String);
 
 impl RKey {
-    fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         RKey("".to_string())
     }
 }
 
 // did ids
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct DidId(pub u64);
 
 impl DidId {
-    fn empty() -> Self {
+    pub(super) fn empty() -> Self {
         DidId(0)
     }
     fn is_empty(&self) -> bool {
@@ -1609,7 +1571,7 @@ impl TargetLinkers {
     /// remove every entry for this linking record.
     ///
     /// returns `false` if there were none
-    fn remove_linker(&mut self, did: &DidId, rkey: &RKey) -> bool {
+    pub(super) fn remove_linker(&mut self, did: &DidId, rkey: &RKey) -> bool {
         // creates are not de-duplicated (eg. a record re-created with the same
         // rkey after a missed delete), so a (did, rkey) can appear more than
         // once. looping ensures we catch any potential duplicate.

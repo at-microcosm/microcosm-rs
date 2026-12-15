@@ -527,6 +527,11 @@ fn describe_metrics() {
             "total batched ops for account deletions"
         );
         describe_counter!(
+            "storage_rocksdb_merge_decode_failures_total",
+            Unit::Count,
+            "target linker merges that hit undecodable values or operands"
+        );
+        describe_counter!(
             "backup_pushes_total",
             Unit::Count,
             "backup rounds (checkpoint + push), by result"

@@ -578,7 +578,7 @@ impl Source {
     }
 }
 
-#[derive(Debug, PartialEq, Hash, Eq, Clone)]
+#[derive(Debug, PartialEq, Hash, Eq, Clone, PartialOrd, Ord)]
 struct RKey(String);
 
 #[derive(Debug, PartialEq, Hash, Eq, Clone)]

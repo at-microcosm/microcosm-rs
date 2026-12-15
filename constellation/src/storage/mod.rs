@@ -9,6 +9,8 @@ pub use mem_store::MemStorage;
 #[cfg(feature = "rocks")]
 pub mod rocks_backup;
 #[cfg(feature = "rocks")]
+pub mod rocks_linkers_merge_op;
+#[cfg(feature = "rocks")]
 pub mod rocks_store;
 #[cfg(feature = "rocks")]
 pub use rocks_store::RocksStorage;
