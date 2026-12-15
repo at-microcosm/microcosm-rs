@@ -447,28 +447,18 @@ impl RocksStorage {
             _rv(&TargetLinkers(vec![(*linker_did_id, linker_rkey.clone())])),
         );
     }
-    fn update_target_linkers<F>(
+    fn merge_remove_target_linkers(
         &self,
         batch: &mut WriteBatch,
         target_id: &TargetId,
-        update: F,
-    ) -> Result<bool>
-    where
-        F: FnOnce(TargetLinkers) -> Option<TargetLinkers>,
-    {
+        linkers: impl IntoIterator<Item = (DidId, RKey)>,
+    ) {
         let cf = self.db.cf_handle(TARGET_LINKERS_CF).unwrap();
-        // don't cache the read since we're going to rewrite it immediately
-        let mut read_opts = ReadOptions::default();
-        read_opts.fill_cache(false);
-        let existing_linkers = match self.db.get_cf_opt(&cf, _rk(target_id), &read_opts)? {
-            Some(bytes) => _vr(&bytes)?,
-            None => TargetLinkers::default(),
-        };
-        let Some(new_linkers) = update(existing_linkers) else {
-            return Ok(false);
-        };
-        batch.put_cf(&cf, _rk(target_id), _rv(&new_linkers));
-        Ok(true)
+        batch.merge_cf(
+            &cf,
+            _rk(target_id),
+            rocks_linkers_merge_op::remove_operand(linkers),
+        );
     }
 
     fn put_link_targets(
@@ -616,12 +606,7 @@ impl RocksStorage {
                 // no change
                 continue;
             }
-            self.update_target_linkers(batch, target_id, |mut linkers| {
-                if !linkers.remove_linker(&did_id, &rkey) {
-                    eprintln!("bug? linked target was missing a link when updating links");
-                }
-                Some(linkers)
-            })?;
+            self.merge_remove_target_linkers(batch, target_id, [(did_id, rkey.clone())]);
         }
         for (target_id, &new_n) in &new_counts {
             if old_counts.get(target_id) == Some(&new_n) {
@@ -653,25 +638,17 @@ impl RocksStorage {
             return Ok(()); // we don't have these links
         };
 
-        // we do read -> modify -> write here: could merge-op in the deletes instead?
-        // otherwise it's another single-thread-constraining thing.
         let mut seen_targets = HashSet::new();
         for RecordLinkTarget(_, target_id) in record_link_targets.0 {
-            // if the record had multiple links to the target from the same
-            // path, remove_linker would already clear them all (to catch
-            // dups from multiple 'create' events).
+            // remove clears every matching entry (eg dups from double-applied writes)
             if !seen_targets.insert(target_id.0) {
                 continue;
             }
-            self.update_target_linkers(batch, &target_id, |mut linkers| {
-                if linkers.0.is_empty() {
-                    eprintln!("bug? linked target was missing when removing links");
-                }
-                if !linkers.remove_linker(&linking_did_id, &RKey(record_id.rkey.clone())) {
-                    eprintln!("bug? linked target was missing a link when removing links");
-                }
-                Some(linkers)
-            })?;
+            self.merge_remove_target_linkers(
+                batch,
+                &target_id,
+                [(linking_did_id, RKey(record_id.rkey()))],
+            );
         }
 
         self.delete_record_link(batch, &record_link_key);
@@ -720,17 +697,11 @@ impl RocksStorage {
         for chunk in rkeys_by_target.chunks(1024) {
             let mut mini_batch = WriteBatch::default();
             for (target_id, rkeys) in chunk {
-                self.update_target_linkers(&mut mini_batch, target_id, |mut linkers| {
-                    let found = linkers.remove_linkers(&did_id, rkeys);
-                    if found < rkeys.len() {
-                        eprintln!(
-                            "bug? could not find {} of {} linkers when removing links while deleting an account",
-                            rkeys.len() - found,
-                            rkeys.len(),
-                        );
-                    }
-                    (found > 0).then_some(linkers)
-                })?;
+                self.merge_remove_target_linkers(
+                    &mut mini_batch,
+                    target_id,
+                    rkeys.iter().map(|rkey| (did_id, rkey.clone())),
+                );
             }
             total_batched_ops += mini_batch.len();
             self.db.write(mini_batch)?; // todo
@@ -1571,6 +1542,7 @@ impl TargetLinkers {
     /// remove every entry for this linking record.
     ///
     /// returns `false` if there were none
+    #[cfg(all(test, feature = "rocks"))]
     pub(super) fn remove_linker(&mut self, did: &DidId, rkey: &RKey) -> bool {
         // creates are not de-duplicated (eg. a record re-created with the same
         // rkey after a missed delete), so a (did, rkey) can appear more than
@@ -1581,21 +1553,6 @@ impl TargetLinkers {
             removed = true;
         }
         removed
-    }
-    /// remove every entry for any of these linking records from one account.
-    ///
-    /// returns how many of the `rkeys` had at least one entry
-    fn remove_linkers(&mut self, did: &DidId, rkeys: &HashSet<RKey>) -> usize {
-        let mut found = HashSet::new();
-        for entry in self
-            .0
-            .iter_mut()
-            .filter(|(d, r)| d == did && rkeys.contains(r))
-        {
-            let (_, rkey) = std::mem::replace(entry, (DidId::empty(), RKey::empty()));
-            found.insert(rkey);
-        }
-        found.len()
     }
     pub fn count(&self) -> (u64, u64) {
         // (linkers, deleted links)

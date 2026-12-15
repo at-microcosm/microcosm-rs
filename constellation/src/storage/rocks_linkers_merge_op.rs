@@ -2,7 +2,7 @@ use bincode::Options as _;
 use metrics::counter;
 use rocksdb::MergeOperands;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use tracing::warn;
 
 use crate::storage::rocks_store::{_bincode_opts, DidId, RKey, TargetLinkers};
@@ -21,6 +21,8 @@ pub enum LinkersOpError {
     MissingKind,
     #[error("base value has unexpected extension marker")]
     BaseValueHasTag,
+    #[error("remove list out of order")]
+    RemovesNotSorted,
 }
 
 impl LinkersOpError {
@@ -30,6 +32,7 @@ impl LinkersOpError {
             Self::UnknownKind(_) => "unknown_kind",
             Self::MissingKind => "missing_kind",
             Self::BaseValueHasTag => "tagged_base",
+            Self::RemovesNotSorted => "removes_not_sorted",
         }
     }
 }
@@ -65,6 +68,8 @@ impl MergePart {
 }
 
 /// to-merge backlinks list changes
+///
+/// critical: `remove` list *must* be kept in sorted order
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
 struct LinkersPatch {
     /// sorted, deduped
@@ -79,7 +84,13 @@ impl LinkersPatch {
         match bytes {
             [EXT_MARKER] => Err(LinkersOpError::MissingKind),
             [EXT_MARKER, kind, rest @ ..] => match ExtKind::from_byte(*kind) {
-                Some(ExtKind::Patch) => Ok(_bincode_opts().deserialize(rest)?),
+                Some(ExtKind::Patch) => {
+                    let patch: LinkersPatch = _bincode_opts().deserialize(rest)?;
+                    if !patch.remove.is_sorted() {
+                        return Err(LinkersOpError::RemovesNotSorted);
+                    }
+                    Ok(patch)
+                }
                 None => Err(LinkersOpError::UnknownKind(*kind)),
             },
             _ => {
@@ -101,17 +112,28 @@ impl LinkersPatch {
             return _bincode_opts().serialize(&self.append).unwrap();
         }
         let mut out = vec![EXT_MARKER, ExtKind::Patch as u8];
+        debug_assert!(
+            self.remove.is_sorted_by(|a, b| a < b),
+            "removes must be sorted"
+        );
         _bincode_opts().serialize_into(&mut out, self).unwrap();
         out
     }
 
+    fn removes(&self, entry: &(DidId, RKey)) -> bool {
+        self.remove.binary_search(entry).is_ok()
+    }
+
     /// combine a patch into ours
     pub fn then(mut self, next: LinkersPatch) -> LinkersPatch {
+        debug_assert!(
+            self.remove.is_sorted_by(|a, b| a < b),
+            "removes must be sorted"
+        );
         if !next.remove.is_empty() {
             // blank any matching removes from our append list
-            let next_removes: HashSet<_> = next.remove.iter().collect();
             for entry in self.append.iter_mut() {
-                if next_removes.contains(&*entry) {
+                if next.removes(entry) {
                     *entry = (DidId::empty(), RKey::empty());
                 }
             }
@@ -124,10 +146,13 @@ impl LinkersPatch {
     }
 
     pub fn apply_to(self, base: &mut Vec<(DidId, RKey)>) {
+        debug_assert!(
+            self.remove.is_sorted_by(|a, b| a < b),
+            "removes must be sorted"
+        );
         if !self.remove.is_empty() {
-            let removing: HashSet<_> = self.remove.iter().collect();
             for entry in base.iter_mut() {
-                if removing.contains(&*entry) {
+                if self.removes(entry) {
                     *entry = (DidId::empty(), RKey::empty());
                 }
             }
@@ -141,6 +166,18 @@ pub fn decode_base(bytes: &[u8]) -> Result<TargetLinkers, LinkersOpError> {
         return Err(LinkersOpError::BaseValueHasTag);
     }
     Ok(_bincode_opts().deserialize(bytes)?)
+}
+
+/// list of removals -> patch op
+pub(super) fn remove_operand(remove: impl IntoIterator<Item = (DidId, RKey)>) -> Vec<u8> {
+    let mut remove: Vec<_> = remove.into_iter().collect();
+    remove.sort();
+    remove.dedup();
+    LinkersPatch {
+        remove,
+        append: vec![],
+    }
+    .encode()
 }
 
 /// merge operands down to base-form (plain TargetLinkers)
@@ -183,7 +220,6 @@ pub(super) fn full_merge_op(
             failures.iter().map(|(part, e)| (part.label(), e)),
         );
     }
-    // TODO: reporting decode failures: should we count by type, and report a summary? we could have a lot of failures i think
     Some(merged)
 }
 
@@ -325,6 +361,31 @@ mod tests {
     fn lone_marker_is_an_error() {
         let err = LinkersPatch::decode(&[EXT_MARKER]).unwrap_err();
         assert!(matches!(err, LinkersOpError::MissingKind), "{err:?}");
+    }
+
+    #[test]
+    fn unsorted_removes_are_an_error() {
+        let unsorted = LinkersPatch {
+            remove: vec![l(2, "a"), l(1, "a")],
+            append: vec![],
+        };
+        // hand-encoded: `encode` is for valid patches only
+        let mut bytes = vec![EXT_MARKER, ExtKind::Patch as u8];
+        bytes.extend(_bincode_opts().serialize(&unsorted).unwrap());
+        let err = LinkersPatch::decode(&bytes).unwrap_err();
+        assert!(matches!(err, LinkersOpError::RemovesNotSorted), "{err:?}");
+    }
+
+    #[test]
+    fn remove_operand_sorts_and_dedups() {
+        let bytes = remove_operand([l(2, "a"), l(1, "b"), l(2, "a"), l(1, "a")]);
+        assert_eq!(
+            LinkersPatch::decode(&bytes).unwrap(),
+            LinkersPatch {
+                remove: vec![l(1, "a"), l(1, "b"), l(2, "a")],
+                append: vec![],
+            }
+        );
     }
 
     #[test]
