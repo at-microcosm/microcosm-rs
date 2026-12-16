@@ -1,8 +1,7 @@
 use super::rocks_backup::{check_checkpoint_dir, run_backup_loop, BackupConfig, BackupSetupError};
-use super::rocks_linkers_merge_op;
 use super::{
-    ActionableEvent, LinkReader, LinkStorage, ManyToManyCursor, Order, PagedAppendingCollection,
-    PagedOrderedCollection, StorageStats,
+    rocks_linkers_merge_op, rocks_linkers_walk, ActionableEvent, LinkReader, LinkStorage,
+    ManyToManyCursor, Order, PagedAppendingCollection, PagedOrderedCollection, StorageStats,
 };
 use crate::{CountsByCount, Did, ManyToManyItem, RecordId};
 
@@ -12,11 +11,12 @@ use metrics::{counter, histogram};
 use microcosm_links::CollectedLink;
 use rocksdb::{
     AsColumnFamilyRef, BlockBasedIndexType, BlockBasedOptions, Cache, ColumnFamilyDescriptor,
-    DBWithThreadMode, IteratorMode, LruCacheOptions, MultiThreaded, Options, PrefixRange,
-    ReadOptions, WriteBatch,
+    DBPinnableSlice, DBWithThreadMode, IteratorMode, LruCacheOptions, MultiThreaded, Options,
+    PrefixRange, ReadOptions, WriteBatch,
 };
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
+use tracing::warn;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
@@ -218,7 +218,11 @@ where
     }
 
     fn estimate_count(&self) -> u64 {
-        self.base.id_seq.load(Ordering::SeqCst) - 1 // -1 because seq zero is reserved
+        self.base.id_seq.load(Ordering::Relaxed) - 1 // -1 because seq zero is reserved
+    }
+    /// the highest-assigned-so-far id (so all other existing ones must be less)
+    fn max_id(&self) -> u64 {
+        self.base.id_seq.load(Ordering::SeqCst)
     }
 
     fn get_or_create_id_val(
@@ -419,6 +423,44 @@ impl RocksStorage {
             return Ok(TargetLinkers::default());
         };
         _vr(&linkers_bytes)
+    }
+    /// avoids copies for optimized linker list reads
+    fn get_target_linkers_raw(&self, target_id: &TargetId) -> Result<Option<DBPinnableSlice<'_>>> {
+        let cf = self.db.cf_handle(TARGET_LINKERS_CF).unwrap();
+        Ok(self.db.get_pinned_cf(&cf, _rk(target_id))?)
+    }
+    /// optimized count without decoding the whole list
+    fn count_linkers(&self, target_id: &TargetId) -> Result<rocks_linkers_walk::LinkerCounts> {
+        let t0 = Instant::now();
+        let counts = self
+            .get_target_linkers_raw(target_id)?
+            .as_deref()
+            .map(rocks_linkers_walk::count)
+            .transpose()
+            .inspect_err(|e| report_walk_error(target_id, e))?
+            .unwrap_or_default();
+        histogram!("storage_rocksdb_linkers_count_seconds", "op" => "count")
+            .record(t0.elapsed().as_secs_f64());
+        Ok(counts)
+    }
+    /// optimized counts with exact distinct-count
+    fn count_linkers_and_distinct(
+        &self,
+        target_id: &TargetId,
+    ) -> Result<(rocks_linkers_walk::LinkerCounts, u64)> {
+        let t0 = Instant::now();
+        let counts = self
+            .get_target_linkers_raw(target_id)?
+            .map(|bytes| {
+                let max_did_id = self.did_id_table.max_id();
+                rocks_linkers_walk::count_and_distinct(&bytes, DidId(max_did_id))
+            })
+            .transpose()
+            .inspect_err(|e| report_walk_error(target_id, e))?
+            .unwrap_or_default();
+        histogram!("storage_rocksdb_linkers_count_seconds", "op" => "count_and_distinct")
+            .record(t0.elapsed().as_secs_f64());
+        Ok(counts)
     }
     /// zero out every duplicate did. bit of a hack, looks the same as deleted, but eh
     fn get_distinct_target_linkers(&self, target_id: &TargetId) -> Result<TargetLinkers> {
@@ -1000,8 +1042,7 @@ impl LinkReader for RocksStorage {
             RPath(path.to_string()),
         );
         if let Some(target_id) = self.target_id_table.get_id_val(&self.db, &target_key)? {
-            let (alive, _) = self.get_target_linkers(&target_id)?.count();
-            Ok(alive)
+            Ok(self.count_linkers(&target_id)?.alive)
         } else {
             Ok(0)
         }
@@ -1014,7 +1055,8 @@ impl LinkReader for RocksStorage {
             RPath(path.to_string()),
         );
         if let Some(target_id) = self.target_id_table.get_id_val(&self.db, &target_key)? {
-            Ok(self.get_target_linkers(&target_id)?.count_distinct_dids())
+            let (_, distinct) = self.count_linkers_and_distinct(&target_id)?;
+            Ok(distinct)
         } else {
             Ok(0)
         }
@@ -1353,7 +1395,7 @@ impl LinkReader for RocksStorage {
         let mut out: HashMap<String, HashMap<String, u64>> = HashMap::new();
         for (target_key, target_id) in self.iter_targets_for_target(&Target(target.into())) {
             let TargetKey(_, Collection(ref collection), RPath(ref path)) = target_key;
-            let (count, _) = self.get_target_linkers(&target_id)?.count();
+            let count = self.count_linkers(&target_id)?.alive;
             out.entry(collection.into())
                 .or_default()
                 .insert(path.clone(), count);
@@ -1368,9 +1410,8 @@ impl LinkReader for RocksStorage {
         let mut out: HashMap<String, HashMap<String, CountsByCount>> = HashMap::new();
         for (target_key, target_id) in self.iter_targets_for_target(&Target(target.into())) {
             let TargetKey(_, Collection(ref collection), RPath(ref path)) = target_key;
-            let target_linkers = self.get_target_linkers(&target_id)?;
-            let (records, _) = target_linkers.count();
-            let distinct_dids = target_linkers.count_distinct_dids();
+            let (counts, distinct_dids) = self.count_linkers_and_distinct(&target_id)?;
+            let records = counts.alive;
             out.entry(collection.into()).or_default().insert(
                 path.clone(),
                 CountsByCount {
@@ -1467,6 +1508,11 @@ impl AsRocksValue for &RecordLinkTargets {}
 impl KeyFromRocks for RecordLinkKey {}
 impl ValueFromRocks for RecordLinkTargets {}
 
+fn report_walk_error(target_id: &TargetId, e: &rocks_linkers_walk::LinkersWalkError) {
+    counter!("storage_rocksdb_linkers_walk_errors_total", "kind" => e.kind_label()).increment(1);
+    warn!(?target_id, error = %e, "failed to walk a stored linkers list");
+}
+
 pub fn _bincode_opts() -> impl BincodeOptions {
     bincode::DefaultOptions::new().with_big_endian() // happier db -- numeric prefixes in lsm
 }
@@ -1509,7 +1555,10 @@ impl DidId {
     pub(super) fn empty() -> Self {
         DidId(0)
     }
-    fn is_empty(&self) -> bool {
+    /// has this id been removed?
+    ///
+    /// id `0` is reserved to mark "gone" ids
+    pub fn is_empty(&self) -> bool {
         self.0 == 0
     }
 }
@@ -1561,7 +1610,8 @@ impl TargetLinkers {
         let gone = total - alive;
         (alive, gone)
     }
-    fn count_distinct_dids(&self) -> u64 {
+    #[cfg(all(test, feature = "rocks"))]
+    pub(super) fn count_distinct_dids(&self) -> u64 {
         self.0
             .iter()
             .filter_map(|(DidId(id), _)| if *id == 0 { None } else { Some(id) })

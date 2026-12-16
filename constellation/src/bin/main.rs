@@ -531,6 +531,16 @@ fn describe_metrics() {
             Unit::Count,
             "target linker merges that hit undecodable values or operands"
         );
+        describe_histogram!(
+            "storage_rocksdb_linkers_count_seconds",
+            Unit::Seconds,
+            "duration of a count read of one target's linkers list (get + walk), by op"
+        );
+        describe_counter!(
+            "storage_rocksdb_linkers_walk_errors_total",
+            Unit::Count,
+            "stored linkers lists that could not be walked, by kind"
+        );
         describe_counter!(
             "backup_pushes_total",
             Unit::Count,

@@ -6,6 +6,9 @@ use microcosm_links::CollectedLink;
 use serde::{Deserialize, Serialize};
 use std::convert::From;
 
+#[cfg(not(target_pointer_width = "64"))]
+compile_error!("constellation needs a 64-bit platform. if you're trying to run on a small machine i want to know about it though!");
+
 #[derive(Debug, PartialEq)]
 pub enum ActionableEvent {
     CreateLinks {

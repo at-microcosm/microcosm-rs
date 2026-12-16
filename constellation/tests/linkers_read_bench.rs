@@ -2,7 +2,7 @@
 //! bsky.app's follows (~287 MB, ~14.7M entries)
 //!
 //! ```sh
-//! cargo test --release --test linkers_read_bench -- --ignored --nocapture
+//! cargo test --release --test linkers_read_bench -- --ignored --nocapture --test-threads=1
 //! ```
 //!
 //! env overrides: `BENCH_ENTRIES`, `BENCH_MAX_DID_ID`, `BENCH_DELETED_PCT`,
@@ -11,6 +11,7 @@
 
 use bincode::Options as _;
 use constellation::storage::rocks_linkers_merge_op::full_merge;
+use constellation::storage::rocks_linkers_walk;
 use constellation::storage::rocks_store::{_bincode_opts, DidId, RKey, TargetLinkers};
 use fixedbitset::FixedBitSet;
 use rand::{rngs::StdRng, Rng, SeedableRng};
@@ -227,44 +228,11 @@ fn walk_hashset(bytes: &[u8]) -> (u64, u64) {
     (alive, seen.len() as u64)
 }
 
-/// bincode drives the walk instead of the hand-written varint reader: each
-/// entry deserializes as (did id, borrowed rkey bytes), and bincode checks the
-/// length prefix and rejects trailing bytes
-struct EachLinker<F>(F);
-
-impl<'de, F: FnMut(u64, &'de [u8])> serde::de::Visitor<'de> for EachLinker<F> {
-    type Value = ();
-    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        f.write_str("a list of linkers")
-    }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
-        while let Some((DidId(did), rkey)) = seq.next_element::<(DidId, &'de [u8])>()? {
-            (self.0)(did, rkey);
-        }
-        Ok(())
-    }
-}
-
-impl<'de, F: FnMut(u64, &'de [u8])> serde::de::DeserializeSeed<'de> for EachLinker<F> {
-    type Value = ();
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
-        d.deserialize_seq(self)
-    }
-}
-
-/// `walk_bitset`, through bincode
-fn serde_walk_bitset(bytes: &[u8], max_did_id: u64) -> (u64, u64) {
-    let bits = usize::try_from(max_did_id + 1).expect("did id space fits usize");
-    let mut alive = 0;
-    let mut seen = FixedBitSet::with_capacity(bits);
-    let each = EachLinker(|did, _| {
-        if did != 0 {
-            alive += 1;
-            seen.insert(usize::try_from(did).expect("did id fits usize"));
-        }
-    });
-    _bincode_opts().deserialize_seed(each, bytes).unwrap();
-    (alive, seen.count_ones(..) as u64)
+/// the service's count path (bincode-driven walk, strategy picked by size)
+fn service_count_and_distinct(bytes: &[u8], max_did_id: u64) -> (u64, u64) {
+    let (counts, distinct) =
+        rocks_linkers_walk::count_and_distinct(bytes, DidId(max_did_id)).unwrap();
+    (counts.alive, distinct)
 }
 
 /// what `TargetLinkers::count_distinct_dids` does (it's private)
@@ -373,8 +341,10 @@ fn huge_list_read_paths() {
         report("walk: alive + FixedBitSet distinct", d);
         assert_eq!(counts, expected);
 
-        let (d, counts) = time(cfg.reps, || serde_walk_bitset(&bytes, cfg.max_did_id));
-        report("serde walk: alive + FixedBitSet distinct", d);
+        let (d, counts) = time(cfg.reps, || {
+            service_count_and_distinct(&bytes, cfg.max_did_id)
+        });
+        report("service: count_and_distinct", d);
         assert_eq!(counts, expected);
 
         let (d, copied) = time(cfg.reps, || bytes.to_vec());
@@ -408,10 +378,7 @@ fn huge_list_read_paths() {
         let (d, (merged, failures)) = time(cfg.reps, || {
             full_merge(Some(bytes.as_slice()), ops.iter().map(Vec::as_slice))
         });
-        report(
-            &format!("full_merge: {} ops ({adds} adds)", ops.len()),
-            d,
-        );
+        report(&format!("full_merge: {} ops ({adds} adds)", ops.len()), d);
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(Entries::new(&merged).count(), cfg.entries + adds);
     }
@@ -424,9 +391,15 @@ fn small_list_distinct_crossover() {
     let cfg = Config::from_env();
     let mut rng = StdRng::seed_from_u64(0x00c0_ffee);
     println!("\ndistinct dids, per list (did ids 1..={})", cfg.max_did_id);
-    println!("  {:>10} {:>12} {:>12}", "entries", "HashSet", "FixedBitSet");
+    println!(
+        "  {:>10} {:>12} {:>12}",
+        "entries", "HashSet", "FixedBitSet"
+    );
     for n in [100, 1_000, 10_000, 30_000, 100_000, 300_000, 1_000_000] {
-        let small = Config { entries: n, ..Config::from_env() };
+        let small = Config {
+            entries: n,
+            ..Config::from_env()
+        };
         let bytes = legacy(generate(&small, DidLayout::Uniform, &mut rng));
         let reps = (10_000_000 / n).clamp(5, 10_000);
         let (hash, expected) = time(reps, || walk_hashset(&bytes));
