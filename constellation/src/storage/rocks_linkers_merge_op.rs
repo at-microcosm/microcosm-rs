@@ -252,7 +252,7 @@ fn report_decode_failures<'e>(
     let mut totals: BTreeMap<(&'static str, &'static str), u64> = BTreeMap::new();
     let mut first = None;
     for (part, e) in failures {
-        *totals.entry((part, e.kind_label())).or_default() *= 1;
+        *totals.entry((part, e.kind_label())).or_default() += 1;
         first.get_or_insert(e);
     }
     let Some(first) = first else {
