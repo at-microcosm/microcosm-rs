@@ -14,7 +14,7 @@ use constellation::storage::rocks_linkers_merge_op::full_merge;
 use constellation::storage::rocks_store::{_bincode_opts, DidId, RKey, TargetLinkers};
 use fixedbitset::FixedBitSet;
 use rand::{rngs::StdRng, Rng, SeedableRng};
-use roaring::RoaringTreemap;
+use roaring::{RoaringBitmap, RoaringTreemap};
 use std::collections::HashSet;
 use std::hint::black_box;
 use std::str::FromStr;
@@ -186,6 +186,19 @@ fn walk_roaring(bytes: &[u8]) -> (u64, u64) {
     (alive, seen.len())
 }
 
+/// (alive, distinct dids), with u32 ids only: not an option past 2^32 dids
+fn walk_roaring32(bytes: &[u8]) -> (u64, u64) {
+    let mut alive = 0;
+    let mut seen = RoaringBitmap::new();
+    for (did, _) in Entries::new(bytes) {
+        if did != 0 {
+            alive += 1;
+            seen.insert(u32::try_from(did).expect("did id fits u32"));
+        }
+    }
+    (alive, seen.len())
+}
+
 /// (alive, distinct dids). in the service `max_did_id` would come from the id
 /// sequence; every id in the list is at most that.
 fn walk_bitset(bytes: &[u8], max_did_id: u64) -> (u64, u64) {
@@ -297,6 +310,10 @@ fn huge_list_read_paths() {
 
         let (d, counts) = time(cfg.reps, || walk_roaring(&bytes));
         report("walk: alive + RoaringTreemap distinct", d);
+        assert_eq!(counts, expected);
+
+        let (d, counts) = time(cfg.reps, || walk_roaring32(&bytes));
+        report("walk: alive + RoaringBitmap (u32) distinct", d);
         assert_eq!(counts, expected);
 
         let (d, counts) = time(cfg.reps, || walk_bitset(&bytes, cfg.max_did_id));
