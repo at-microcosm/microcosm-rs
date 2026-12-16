@@ -1,7 +1,7 @@
 use anyhow::Result;
 use clap::{Parser, ValueEnum};
 use metrics::{describe_counter, describe_gauge, describe_histogram, Unit};
-use metrics_exporter_prometheus::PrometheusBuilder;
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder};
 use std::net::SocketAddr;
 use std::num::{NonZero, NonZeroUsize};
 use std::path::PathBuf;
@@ -399,13 +399,42 @@ fn run(
     Ok(())
 }
 
+const SECONDS_BUCKETS: &[f64] = &[
+    0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
+    5.0, 10.0, 30.0, 60.0,
+];
+const BYTES_BUCKETS: &[f64] = &[
+    256.0, 1024.0, 4096.0, 16384.0, 65536.0, 262144.0, 1048576.0, 4194304.0,
+];
+const COUNT_BUCKETS: &[f64] = &[
+    0.0,
+    1.0,
+    10.0,
+    100.0,
+    1_000.0,
+    10_000.0,
+    100_000.0,
+    1_000_000.0,
+    10_000_000.0,
+];
+
+/// real buckets (labels from collections, origin, ua get only summaries)
+const BUCKETED_HISTOGRAMS: &[(&str, &[f64])] = &[
+    ("storage_rocksdb_linkers_count_seconds", SECONDS_BUCKETS),
+    ("storage_rocksdb_read_seconds", SECONDS_BUCKETS),
+    ("storage_rocksdb_action_seconds", SECONDS_BUCKETS),
+    ("storage_rocksdb_delete_account_ops", COUNT_BUCKETS),
+    ("jetstream_read_bytes_decompressed", BYTES_BUCKETS),
+    ("jetstream_events_queued", COUNT_BUCKETS),
+];
+
 fn install_metrics_server(metrics_bind: SocketAddr) -> Result<()> {
     println!("installing metrics server...");
     #[expect(
         deprecated,
         reason = "would change counters to _total suffix, needs dash updates"
     )]
-    PrometheusBuilder::new()
+    let mut builder = PrometheusBuilder::new()
         .idle_timeout(
             metrics_util::MetricKindMask::ALL,
             Some(time::Duration::from_secs(900)), // 15 min
@@ -413,9 +442,11 @@ fn install_metrics_server(metrics_bind: SocketAddr) -> Result<()> {
         .set_quantiles(&[0.5, 0.9, 0.99, 1.0])?
         .set_bucket_duration(time::Duration::from_secs(30))?
         .set_bucket_count(NonZero::new(10).unwrap()) // count * duration = 5 mins. stuff doesn't happen that fast here.
-        .set_enable_unit_suffix(true)
-        .with_http_listener(metrics_bind)
-        .install()?;
+        .set_enable_unit_suffix(true);
+    for (name, buckets) in BUCKETED_HISTOGRAMS {
+        builder = builder.set_buckets_for_metric(Matcher::Full(name.to_string()), buckets)?;
+    }
+    builder.with_http_listener(metrics_bind).install()?;
     describe_metrics();
     println!("metrics server installed! listening at {metrics_bind:?}");
     Ok(())
