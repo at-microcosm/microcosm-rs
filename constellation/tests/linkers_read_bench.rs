@@ -214,6 +214,59 @@ fn walk_bitset(bytes: &[u8], max_did_id: u64) -> (u64, u64) {
     (alive, seen.count_ones(..) as u64)
 }
 
+/// (alive, distinct dids), small-list style
+fn walk_hashset(bytes: &[u8]) -> (u64, u64) {
+    let mut alive = 0;
+    let mut seen = HashSet::new();
+    for (did, _) in Entries::new(bytes) {
+        if did != 0 {
+            alive += 1;
+            seen.insert(did);
+        }
+    }
+    (alive, seen.len() as u64)
+}
+
+/// bincode drives the walk instead of the hand-written varint reader: each
+/// entry deserializes as (did id, borrowed rkey bytes), and bincode checks the
+/// length prefix and rejects trailing bytes
+struct EachLinker<F>(F);
+
+impl<'de, F: FnMut(u64, &'de [u8])> serde::de::Visitor<'de> for EachLinker<F> {
+    type Value = ();
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("a list of linkers")
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(mut self, mut seq: A) -> Result<(), A::Error> {
+        while let Some((DidId(did), rkey)) = seq.next_element::<(DidId, &'de [u8])>()? {
+            (self.0)(did, rkey);
+        }
+        Ok(())
+    }
+}
+
+impl<'de, F: FnMut(u64, &'de [u8])> serde::de::DeserializeSeed<'de> for EachLinker<F> {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        d.deserialize_seq(self)
+    }
+}
+
+/// `walk_bitset`, through bincode
+fn serde_walk_bitset(bytes: &[u8], max_did_id: u64) -> (u64, u64) {
+    let bits = usize::try_from(max_did_id + 1).expect("did id space fits usize");
+    let mut alive = 0;
+    let mut seen = FixedBitSet::with_capacity(bits);
+    let each = EachLinker(|did, _| {
+        if did != 0 {
+            alive += 1;
+            seen.insert(usize::try_from(did).expect("did id fits usize"));
+        }
+    });
+    _bincode_opts().deserialize_seed(each, bytes).unwrap();
+    (alive, seen.count_ones(..) as u64)
+}
+
 /// what `TargetLinkers::count_distinct_dids` does (it's private)
 fn hashset_distinct(linkers: &TargetLinkers) -> u64 {
     linkers
@@ -238,7 +291,7 @@ fn time<T>(reps: usize, mut f: impl FnMut() -> T) -> (Duration, T) {
 }
 
 fn report(label: &str, d: Duration) {
-    println!("  {label:<40} {:>8.3}s", d.as_secs_f64());
+    println!("  {label:<44} {:>8.3}s", d.as_secs_f64());
 }
 
 /// the current read path, phase by phase: (alive, distinct)
@@ -320,6 +373,10 @@ fn huge_list_read_paths() {
         report("walk: alive + FixedBitSet distinct", d);
         assert_eq!(counts, expected);
 
+        let (d, counts) = time(cfg.reps, || serde_walk_bitset(&bytes, cfg.max_did_id));
+        report("serde walk: alive + FixedBitSet distinct", d);
+        assert_eq!(counts, expected);
+
         let (d, copied) = time(cfg.reps, || bytes.to_vec());
         report("merge floor: copy the base", d);
         drop(copied);
@@ -357,5 +414,28 @@ fn huge_list_read_paths() {
         );
         assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(Entries::new(&merged).count(), cfg.entries + adds);
+    }
+}
+
+/// where a bitset over the whole did id space starts beating a HashSet
+#[test]
+#[ignore = "benchmark: wants --release"]
+fn small_list_distinct_crossover() {
+    let cfg = Config::from_env();
+    let mut rng = StdRng::seed_from_u64(0x00c0_ffee);
+    println!("\ndistinct dids, per list (did ids 1..={})", cfg.max_did_id);
+    println!("  {:>10} {:>12} {:>12}", "entries", "HashSet", "FixedBitSet");
+    for n in [100, 1_000, 10_000, 30_000, 100_000, 300_000, 1_000_000] {
+        let small = Config { entries: n, ..Config::from_env() };
+        let bytes = legacy(generate(&small, DidLayout::Uniform, &mut rng));
+        let reps = (10_000_000 / n).clamp(5, 10_000);
+        let (hash, expected) = time(reps, || walk_hashset(&bytes));
+        let (bits, counts) = time(reps, || walk_bitset(&bytes, cfg.max_did_id));
+        assert_eq!(counts, expected);
+        println!(
+            "  {n:>10} {:>10.1}µs {:>10.1}µs",
+            hash.as_secs_f64() * 1e6,
+            bits.as_secs_f64() * 1e6,
+        );
     }
 }
