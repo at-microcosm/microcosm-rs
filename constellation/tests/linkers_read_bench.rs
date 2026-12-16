@@ -351,37 +351,75 @@ fn huge_list_read_paths() {
         report("merge floor: copy the base", d);
         drop(copied);
 
-        let one_add = legacy(vec![(DidId(cfg.max_did_id), RKey(tid(0, 0)))]);
+        let one_add_entry = (DidId(cfg.max_did_id), RKey(tid(0, 0)));
+        let one_add = legacy(vec![one_add_entry.clone()]);
+        let (d, expected) = time(cfg.reps, || {
+            decode_apply_encode(
+                &bytes,
+                &HashSet::new(),
+                std::slice::from_ref(&one_add_entry),
+            )
+        });
+        report("old merge path: 1 add", d);
         let (d, (merged, failures)) = time(cfg.reps, || {
             full_merge(Some(bytes.as_slice()), [one_add.as_slice()])
         });
         report("full_merge: 1 legacy add", d);
         assert!(failures.is_empty(), "{failures:?}");
-        assert_eq!(Entries::new(&merged).count(), cfg.entries + 1);
-        drop(merged);
+        assert!(
+            merged == expected,
+            "1-add merge differs from decode/apply/encode"
+        );
+        drop((merged, expected));
 
         // mostly single adds, with a remove every ~6th op
-        let ops: Vec<Vec<u8>> = {
-            let mut removes = to_remove.iter();
-            (0..cfg.merge_ops)
-                .filter_map(|i| {
-                    if i % 6 == 5 {
-                        removes.next().map(remove_operand)
-                    } else {
-                        let did = rng.random_range(1..=cfg.max_did_id);
-                        Some(legacy(vec![(DidId(did), RKey(tid(i as u64, 0)))]))
-                    }
-                })
-                .collect()
-        };
-        let adds = ops.iter().filter(|op| op[0] != 255).count();
+        let mut removes = to_remove.iter();
+        let mut removed = HashSet::new();
+        let mut added = vec![];
+        let ops: Vec<Vec<u8>> = (0..cfg.merge_ops)
+            .filter_map(|i| {
+                if i % 6 == 5 {
+                    let entry = removes.next()?;
+                    removed.insert(entry.clone());
+                    Some(remove_operand(entry))
+                } else {
+                    let did = rng.random_range(1..=cfg.max_did_id);
+                    let entry = (DidId(did), RKey(tid(i as u64, 0)));
+                    added.push(entry.clone());
+                    Some(legacy(vec![entry]))
+                }
+            })
+            .collect();
+        let label = format!("{} ops ({} adds)", ops.len(), added.len());
+        let (d, expected) = time(cfg.reps, || decode_apply_encode(&bytes, &removed, &added));
+        report(&format!("old merge path: {label}"), d);
         let (d, (merged, failures)) = time(cfg.reps, || {
             full_merge(Some(bytes.as_slice()), ops.iter().map(Vec::as_slice))
         });
-        report(&format!("full_merge: {} ops ({adds} adds)", ops.len()), d);
+        report(&format!("full_merge: {label}"), d);
         assert!(failures.is_empty(), "{failures:?}");
-        assert_eq!(Entries::new(&merged).count(), cfg.entries + adds);
+        assert!(
+            merged == expected,
+            "{label} merge differs from decode/apply/encode"
+        );
     }
+}
+
+/// the old full merge's work, done independently of the merge op: decode the
+/// base, zero removed entries, append, re-encode. the removes here only ever
+/// match base entries (adds get distinct rkeys), so their order against the
+/// adds doesn't matter.
+fn decode_apply_encode(bytes: &[u8], removes: &HashSet<Entry>, adds: &[Entry]) -> Vec<u8> {
+    let TargetLinkers(mut linkers) = _bincode_opts().deserialize(bytes).unwrap();
+    if !removes.is_empty() {
+        for entry in linkers.iter_mut() {
+            if removes.contains(entry) {
+                *entry = (DidId(0), RKey(String::new()));
+            }
+        }
+    }
+    linkers.extend_from_slice(adds);
+    _bincode_opts().serialize(&TargetLinkers(linkers)).unwrap()
 }
 
 /// where a bitset over the whole did id space starts beating a HashSet

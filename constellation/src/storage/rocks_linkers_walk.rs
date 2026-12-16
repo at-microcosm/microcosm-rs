@@ -50,11 +50,8 @@ impl LinkerCounts {
 }
 
 /// visit all linkers without decoding them
-pub fn for_each_linker<'a>(
-    bytes: &'a [u8],
-    f: impl FnMut(DidId, &'a [u8]),
-) -> Result<(), LinkersWalkError> {
-    Ok(_bincode_opts().deserialize_seed(EachLinker(f), bytes)?)
+pub fn for_each_linker<'a>(bytes: &'a [u8], f: impl FnMut(DidId, &'a [u8])) -> bincode::Result<()> {
+    _bincode_opts().deserialize_seed(EachLinker(f), bytes)
 }
 
 pub fn count(bytes: &[u8]) -> Result<LinkerCounts, LinkersWalkError> {

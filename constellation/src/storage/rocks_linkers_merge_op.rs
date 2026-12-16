@@ -3,13 +3,22 @@ use metrics::counter;
 use rocksdb::MergeOperands;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ops::Range;
 use tracing::warn;
 
+use crate::storage::rocks_linkers_walk::for_each_linker;
 use crate::storage::rocks_store::{_bincode_opts, DidId, RKey, TargetLinkers};
 
 /// never used to start a bincode varint (reserved, so, slight future danger,
 /// but i think our bincode version is no longer developed)
 const EXT_MARKER: u8 = 255; // 254 is also never used here (u128)
+
+/// raw deleted entry in stored linkers list
+///
+/// (the place in the list must be kept for stable client paging)
+///
+/// bincode encodes this as 0x0000: did_id=0, and empty string len-prefix=0
+const ZEROED_LINKER: [u8; 2] = [0, 0];
 
 #[derive(Debug, thiserror::Error)]
 pub enum LinkersOpError {
@@ -67,6 +76,46 @@ impl MergePart {
     }
 }
 
+/// serialized list with indexes from a scan
+struct ScannedBase<'a> {
+    bytes: &'a [u8],
+    len: u64,
+    /// length prefix (bincode's number of items in the vec) is varint
+    length_prefix_len: usize,
+    /// in-order list of ranges containing links being removed
+    to_be_removed: Vec<Range<usize>>,
+}
+
+impl<'a> ScannedBase<'a> {
+    fn scan(bytes: &'a [u8], patch: &LinkersPatch) -> Result<Self, LinkersOpError> {
+        if bytes.first() == Some(&EXT_MARKER) {
+            return Err(LinkersOpError::BaseValueHasTag);
+        }
+        let mut rest = bytes;
+        // explicitly decode the bincode vec-len prefix
+        let len: u64 = _bincode_opts().deserialize_from(&mut rest)?;
+        // and save how far we advanced as the length prefix's own varint len
+        // as our first offset
+        let length_prefix_len = bytes.len() - rest.len();
+
+        let mut to_be_removed = vec![];
+        let mut current_entry_idx = length_prefix_len;
+        for_each_linker(bytes, |did_id, rkey| {
+            let entry_end_idx = rkey.as_ptr() as usize - bytes.as_ptr() as usize + rkey.len(); // we do some pointer math
+            if patch.removes_raw(did_id, rkey) {
+                to_be_removed.push(current_entry_idx..entry_end_idx);
+            }
+            current_entry_idx = entry_end_idx;
+        })?;
+        Ok(Self {
+            bytes,
+            len,
+            length_prefix_len,
+            to_be_removed,
+        })
+    }
+}
+
 /// to-merge backlinks list changes
 ///
 /// critical: `remove` list *must* be kept in sorted order
@@ -120,8 +169,14 @@ impl LinkersPatch {
         out
     }
 
-    fn removes(&self, entry: &(DidId, RKey)) -> bool {
-        self.remove.binary_search(entry).is_ok()
+    fn removes(&self, (did_id, RKey(rkey)): &(DidId, RKey)) -> bool {
+        self.removes_raw(*did_id, rkey.as_bytes())
+    }
+
+    fn removes_raw(&self, did_id: DidId, rkey: &[u8]) -> bool {
+        self.remove
+            .binary_search_by(|(d, RKey(r))| d.cmp(&did_id).then_with(|| r.as_bytes().cmp(rkey)))
+            .is_ok()
     }
 
     /// combine a patch into ours
@@ -145,6 +200,7 @@ impl LinkersPatch {
         self
     }
 
+    #[cfg(test)]
     pub fn apply_to(self, base: &mut Vec<(DidId, RKey)>) {
         debug_assert!(
             self.remove.is_sorted_by(|a, b| a < b),
@@ -158,6 +214,35 @@ impl LinkersPatch {
             }
         }
         base.extend(self.append);
+    }
+
+    pub fn write_onto(self, base: Option<ScannedBase>) -> Vec<u8> {
+        let Some(base) = base else {
+            return _bincode_opts().serialize(&self.append).unwrap();
+        };
+        let appended_size = _bincode_opts().serialized_size(&self.append).unwrap() as usize;
+        let mut out = Vec::with_capacity(base.bytes.len() + appended_size);
+        let new_list_len = base.len + self.append.len() as u64;
+        // bincode writes the vec's length prefix first,
+        _bincode_opts()
+            .serialize_into(&mut out, &new_list_len)
+            .unwrap();
+        let mut copy_idx = base.length_prefix_len;
+        for entry in base.to_be_removed {
+            // copy things before the removal,
+            out.extend_from_slice(&base.bytes[copy_idx..entry.start]);
+            // put a zero in its place
+            out.extend_from_slice(&ZEROED_LINKER);
+            // advance our base cursor past the one we're removing
+            copy_idx = entry.end;
+        }
+        // all removals applied, copy any remaining tail
+        out.extend_from_slice(&base.bytes[copy_idx..]);
+        // and then put the new links on the end
+        for entry in &self.append {
+            _bincode_opts().serialize_into(&mut out, entry).unwrap();
+        }
+        out
     }
 }
 
@@ -186,14 +271,6 @@ pub fn full_merge<'a>(
     operands: impl IntoIterator<Item = &'a [u8]>,
 ) -> (Vec<u8>, Vec<(MergePart, LinkersOpError)>) {
     let mut failures = vec![];
-    let mut linkers = match existing.map(decode_base) {
-        None => vec![],
-        Some(Ok(TargetLinkers(l))) => l,
-        Some(Err(e)) => {
-            failures.push((MergePart::Base, e));
-            vec![]
-        }
-    };
     // fold operands together first so we only apply to a maybe-big base once
     let mut patch = LinkersPatch::default();
     for op in operands {
@@ -202,8 +279,14 @@ pub fn full_merge<'a>(
             Err(e) => failures.push((MergePart::Operand, e)),
         }
     }
-    patch.apply_to(&mut linkers);
-    (_bincode_opts().serialize(&linkers).unwrap(), failures)
+    let base = existing
+        .map(|bytes| ScannedBase::scan(bytes, &patch))
+        .transpose()
+        .unwrap_or_else(|e| {
+            failures.push((MergePart::Base, e));
+            None
+        });
+    (patch.write_onto(base), failures)
 }
 
 pub(super) fn full_merge_op(
@@ -305,6 +388,58 @@ mod tests {
     }
     fn round_trip(patch: LinkersPatch) -> LinkersPatch {
         LinkersPatch::decode(&patch.encode()).unwrap()
+    }
+
+    /// the decode/apply/serialize full merge that the byte-level one replaced
+    fn reference_full_merge<'a>(
+        existing: Option<&[u8]>,
+        operands: impl IntoIterator<Item = &'a [u8]>,
+    ) -> (Vec<u8>, Vec<(MergePart, LinkersOpError)>) {
+        let mut failures = vec![];
+        let mut linkers = match existing.map(decode_base) {
+            None => vec![],
+            Some(Ok(TargetLinkers(l))) => l,
+            Some(Err(e)) => {
+                failures.push((MergePart::Base, e));
+                vec![]
+            }
+        };
+        let mut patch = LinkersPatch::default();
+        for op in operands {
+            match LinkersPatch::decode(op) {
+                Ok(next) => patch = patch.then(next),
+                Err(e) => failures.push((MergePart::Operand, e)),
+            }
+        }
+        patch.apply_to(&mut linkers);
+        (_bincode_opts().serialize(&linkers).unwrap(), failures)
+    }
+
+    /// (part, error kind) of each failure, in a stable order
+    fn failure_kinds(
+        failures: &[(MergePart, LinkersOpError)],
+    ) -> Vec<(&'static str, &'static str)> {
+        let mut kinds: Vec<_> = failures
+            .iter()
+            .map(|(part, e)| (part.label(), e.kind_label()))
+            .collect();
+        kinds.sort();
+        kinds
+    }
+
+    /// full_merge's bytes and failures equal the reference's; returns the merged bytes
+    #[track_caller]
+    fn assert_matches_reference(existing: Option<&[u8]>, operands: &[&[u8]], ctx: &str) -> Vec<u8> {
+        let (merged, failures) = full_merge(existing, operands.iter().copied());
+        let (expected, expected_failures) =
+            reference_full_merge(existing, operands.iter().copied());
+        assert_eq!(merged, expected, "merged bytes, {ctx}");
+        assert_eq!(
+            failure_kinds(&failures),
+            failure_kinds(&expected_failures),
+            "failures, {ctx}"
+        );
+        merged
     }
 
     #[test]
@@ -620,6 +755,8 @@ mod tests {
                     expected,
                     "full merge, {ctx}"
                 );
+                let ops: Vec<&[u8]> = encoded.iter().map(Vec::as_slice).collect();
+                assert_matches_reference(base_bytes.as_deref(), &ops, &ctx);
 
                 for k in 0..=seq.len() {
                     let split = round_trip(fold(&seq[..k])).then(round_trip(fold(&seq[k..])));
@@ -638,8 +775,212 @@ mod tests {
                         expected,
                         "partial at {k} then full, {ctx}"
                     );
+                    let ops: Vec<&[u8]> = std::iter::once(partial.as_slice())
+                        .chain(encoded[k..].iter().map(Vec::as_slice))
+                        .collect();
+                    assert_matches_reference(
+                        base_bytes.as_deref(),
+                        &ops,
+                        &format!("partial at {k}, {ctx}"),
+                    );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn byte_merge_zeroes_removed_entries_in_place() {
+        let base = [l(1, "a"), l(2, "b"), l(3, "c"), l(4, "d"), l(5, "e")];
+        let base_bytes = legacy(&base);
+        type List = Vec<(DidId, RKey)>;
+        // (name, removes, expected)
+        let cases: [(&str, List, List); 5] = [
+            (
+                "first",
+                vec![l(1, "a")],
+                vec![zeroed(), l(2, "b"), l(3, "c"), l(4, "d"), l(5, "e")],
+            ),
+            (
+                "last",
+                vec![l(5, "e")],
+                vec![l(1, "a"), l(2, "b"), l(3, "c"), l(4, "d"), zeroed()],
+            ),
+            (
+                "adjacent",
+                vec![l(2, "b"), l(3, "c")],
+                vec![l(1, "a"), zeroed(), zeroed(), l(4, "d"), l(5, "e")],
+            ),
+            (
+                "all",
+                base.to_vec(),
+                vec![zeroed(), zeroed(), zeroed(), zeroed(), zeroed()],
+            ),
+            (
+                "no match",
+                vec![l(1, "b"), l(2, "a"), l(9, "e")],
+                base.to_vec(),
+            ),
+        ];
+        for (name, removes, expected) in cases {
+            let op = remove_operand(removes);
+            let merged = assert_matches_reference(Some(&base_bytes), &[&op], name);
+            assert_eq!(merged, legacy(&expected), "{name}");
+        }
+    }
+
+    #[test]
+    fn byte_merge_zeroes_every_duplicate() {
+        let base = legacy(&[l(1, "a"), l(2, "x"), l(1, "a"), zeroed(), l(1, "a")]);
+        let op = remove_operand([l(1, "a")]);
+        let merged = assert_matches_reference(Some(&base), &[&op], "duplicates");
+        assert_eq!(
+            merged,
+            legacy(&[zeroed(), l(2, "x"), zeroed(), zeroed(), zeroed()])
+        );
+    }
+
+    #[test]
+    fn byte_merge_across_varint_widths() {
+        let long = |n| "x".repeat(n);
+        let base = vec![
+            l(250, "a"),
+            l(251, "a"),
+            l(u16::MAX as u64, &long(250)),
+            l(u16::MAX as u64 + 1, &long(251)),
+            l(u32::MAX as u64, &long(70_000)),
+            l(u32::MAX as u64 + 1, "b"),
+            l(u64::MAX, "c"),
+            zeroed(),
+        ];
+        let base_bytes = legacy(&base);
+        // remove every other entry, so copied runs and zeroed entries alternate
+        // across each width boundary
+        for parity in [0, 1] {
+            let removes: Vec<_> = base
+                .iter()
+                .skip(parity)
+                .step_by(2)
+                .filter(|(did_id, _)| !did_id.is_empty())
+                .cloned()
+                .collect();
+            let op = remove_operand(removes);
+            let adds = legacy(&[l(251, &long(251)), l(u64::MAX, "d")]);
+            assert_matches_reference(
+                Some(&base_bytes),
+                &[&op, &adds],
+                &format!("parity {parity}"),
+            );
+        }
+    }
+
+    #[test]
+    fn byte_merge_orders_rkeys_by_bytes() {
+        // byte order differs from char-ish intuition: 'Z' < 'a' < 'é' < '🦋'
+        let rkeys = ["", "Z", "a", "aa", "b", "é", "ée", "🦋", "🦋a"];
+        let base: Vec<_> = rkeys.iter().map(|r| l(7, r)).collect();
+        let base_bytes = legacy(&base);
+        for remove in rkeys {
+            let op = remove_operand([l(7, remove)]);
+            let merged = assert_matches_reference(Some(&base_bytes), &[&op], remove);
+            let expected: Vec<_> = rkeys
+                .iter()
+                .map(|r| if *r == remove { zeroed() } else { l(7, r) })
+                .collect();
+            assert_eq!(merged, legacy(&expected), "remove {remove:?}");
+        }
+        // several at once, through one sorted remove list
+        let op = remove_operand([l(7, "🦋"), l(7, "Z"), l(7, "é")]);
+        assert_matches_reference(Some(&base_bytes), &[&op], "several");
+    }
+
+    #[test]
+    fn byte_merge_grows_the_length_prefix() {
+        // 250 entries is a 1-byte length prefix; 251 needs 3 bytes. and
+        // 65535 -> 65536 crosses from 3 bytes to 5.
+        for n in [250, 65_535] {
+            let base: Vec<_> = (0..n).map(|i| l(i + 1, "a")).collect();
+            let base_bytes = legacy(&base);
+            let add = legacy(&[l(1, "b")]);
+            let rm = remove_operand([l(1, "a")]);
+            let merged = assert_matches_reference(Some(&base_bytes), &[&add, &rm], &format!("{n}"));
+            assert!(merged.len() > base_bytes.len(), "{n}");
+            assert_eq!(decode_base(&merged).unwrap().0.len() as u64, n + 1, "{n}");
+        }
+    }
+
+    #[test]
+    fn byte_merge_bases_with_nothing_to_copy() {
+        let adds = legacy(&[l(1, "a"), l(2, "b")]);
+        let rm = remove_operand([l(1, "a")]);
+        for (name, base) in [("no base", None), ("empty list", Some(legacy(&[])))] {
+            for ops in [vec![], vec![adds.as_slice()], vec![adds.as_slice(), &rm]] {
+                assert_matches_reference(
+                    base.as_deref(),
+                    &ops,
+                    &format!("{name}, {} ops", ops.len()),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn byte_merge_matches_reference_on_bad_bases() {
+        let good = legacy(&[l(1, "abc"), l(300, "defg")]);
+        assert_eq!(good[0], 2);
+        let truncated = good[..good.len() - 1].to_vec();
+        let trailing = [good.as_slice(), &[0u8]].concat();
+        let overlong = [&[3u8], &good[1..]].concat();
+        let tagged = rm(l(1, "abc")).encode();
+        let adds = legacy(&[l(5, "x")]);
+        let remove = remove_operand([l(1, "abc")]);
+        for (name, base) in [
+            ("empty bytes", vec![]),
+            ("truncated", truncated),
+            ("trailing", trailing),
+            ("overlong", overlong),
+            ("tagged", tagged),
+        ] {
+            let (merged, failures) = full_merge(Some(&base), [adds.as_slice(), &remove]);
+            assert_eq!(merged, legacy(&[l(5, "x")]), "{name}");
+            assert!(
+                matches!(failures.as_slice(), [(MergePart::Base, _)]),
+                "{name}: {failures:?}"
+            );
+            assert_matches_reference(Some(&base), &[&adds, &remove], name);
+        }
+    }
+
+    #[test]
+    fn byte_merge_matches_reference_random() {
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+        let rkeys = ["", "a", "b", "é", "🦋", "3lbmpqzksnc2t"];
+        let mut rng = StdRng::seed_from_u64(0xb17e);
+        let entry = |rng: &mut StdRng| {
+            if rng.random_bool(0.1) {
+                zeroed()
+            } else {
+                let did = [1, 2, 250, 251, 70_000][rng.random_range(0..5)];
+                l(did, rkeys[rng.random_range(0..rkeys.len())])
+            }
+        };
+        for i in 0..1_000 {
+            let base: Vec<_> = (0..rng.random_range(0..40))
+                .map(|_| entry(&mut rng))
+                .collect();
+            let base_bytes = rng.random_bool(0.9).then(|| legacy(&base));
+            let ops: Vec<Vec<u8>> = (0..rng.random_range(0..6))
+                .map(|_| {
+                    let n = rng.random_range(1..4);
+                    let entries: Vec<_> = (0..n).map(|_| entry(&mut rng)).collect();
+                    if rng.random_bool(0.5) {
+                        legacy(&entries)
+                    } else {
+                        remove_operand(entries.into_iter().filter(|(d, _)| !d.is_empty()))
+                    }
+                })
+                .collect();
+            let ops: Vec<&[u8]> = ops.iter().map(Vec::as_slice).collect();
+            assert_matches_reference(base_bytes.as_deref(), &ops, &format!("case {i}"));
         }
     }
 
